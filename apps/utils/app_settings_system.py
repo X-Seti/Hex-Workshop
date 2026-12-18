@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-#This goes in root/apps/utils/app_settings_system.py - version 74
+#this belongs in apps/utils/app_settings_system.py - Version: 118
 # $vers" X-Seti - June26, 2025 - App Factory - Package theme settings
 
 """
@@ -10,6 +10,14 @@ Settings management without demo code
 import json
 import os
 from pathlib import Path
+import sys
+
+_root = str(Path(__file__).resolve().parents[2])   # run as script: find apps/
+if _root not in sys.path:
+    sys.path.insert(0, _root)
+import apps.methods
+if str(Path(_root, 'apps', 'methods')) not in apps.methods.__path__:   # shared by a tool: helpers it lacks
+    apps.methods.__path__.append(str(Path(_root, 'apps', 'methods')))
 from PyQt6.QtCore import Qt, pyqtSignal, QDateTime  # Fixed: Added QDateTime
 from PyQt6.QtGui import QFont
 
@@ -25,8 +33,21 @@ from PyQt6.QtWidgets import (
     QScrollArea, QFrame, QLineEdit, QListWidget
 )
 
-from PyQt6.QtCore import Qt, pyqtSignal, QTimer, QThread, pyqtSlot, QRect, QDateTime, QByteArray
+from PyQt6 import sip
+from PyQt6.QtCore import Qt, pyqtSignal, QEvent, QObject, QTimer, QThread, pyqtSlot, QRect, QDateTime, QByteArray
 from PyQt6.QtGui import QFont, QColor, QPixmap, QPainter, QCursor
+
+from apps.utils.depends.appsys_logic_func import AppsysLogicMixin
+from apps.utils.depends.appsys_ui_func import AppsysUIMixin
+from apps.utils.depends.appsys_win_func import AppsysWinMixin
+from apps.utils.depends.appsys_demo_func import AppsysDemoMixin
+from apps.utils.depends.appsys_gallery_func import AppsysGalleryMixin
+from apps.utils.depends.appsys_gadgets_func import AppsysGadgetsMixin
+from apps.utils.depends.appsys_plasma_func import AppsysPlasmaMixin
+from apps.utils.depends.appsys_glass_func import AppsysGlassMixin
+from apps.utils.depends.appsys_panel_test_func import AppsysPanelTestMixin
+from apps.utils.depends.App_System_Setting_Svg_icons import IconProvider
+from apps.methods.dock_panels import DockPanelsMixin
 
 
 # Check for screen capture libraries (for robust color picking)
@@ -77,42 +98,64 @@ App_build = "23.69" #32 is from version 32 up top.
 App_auth = "X-Seti"
 
 
+
+def _luminance(c): #vers 1
+    """Relative luminance of '#rrggbb' or 'rgba(...)'; None if neither."""
+    import re
+    m = re.match(r'#?([0-9a-fA-F]{6})', c.strip())
+    if m:
+        ch = [int(m.group(1)[k:k + 2], 16) / 255 for k in (0, 2, 4)]
+    else:                                                # rgba(r, g, b, a) from colour transparency
+        nums = re.findall(r'[\d.]+', c)
+        if not c.strip().startswith('rgb') or len(nums) < 3:
+            return None
+        ch = [float(v) / 255 for v in nums[:3]]
+    ch = [v / 12.92 if v <= 0.03928 else ((v + 0.055) / 1.055) ** 2.4 for v in ch]
+    return 0.2126 * ch[0] + 0.7152 * ch[1] + 0.0722 * ch[2]
+
+
+def _contrast(a: str, b: str) -> float: #vers 1
+    """Contrast of two colours, 1 (same) to 21; 21 if either is unknown."""
+    la, lb = _luminance(a), _luminance(b)
+    if la is None or lb is None:
+        return 21.0
+    return (max(la, lb) + 0.05) / (min(la, lb) + 0.05)
+
+
+def _readable_text(bg: str, fg: str) -> str: #vers 3
+    """fg if it reads on bg (contrast 3:1), else black or white."""
+    if _contrast(bg, fg) >= 3:
+        return fg
+    return '#000000' if _luminance(bg) > 0.4 else '#ffffff'
+
+
+def _progress_text(fill: str, empty: str, fg: str) -> str: #vers 1
+    """Percentage colour that reads on the filled and the empty part of a progress bar."""
+    def worst(c): #vers 1
+        return min(_contrast(c, fill), _contrast(c, empty))
+    return fg if worst(fg) >= 3 else max(('#000000', '#ffffff', fg), key=worst)
+
+
+def _disabled_color(colors) -> str: #vers 2
+    """Theme's disabled text; faded normal text where that can't be read or looks like normal text."""
+    bg, text = parse_color(colors.get('bg_primary', '#ffffff')), parse_color(colors.get('text_primary', '#000000'))
+    own = parse_color(colors.get('disabled_text') or '#888888')
+    behind = [parse_color(colors.get(k) or bg.name()).name() for k in ('bg_primary', 'panel_bg', 'button_normal')]
+    def reads(c): #vers 1
+        return min(_contrast(c.name(), b) for b in behind) >= 2
+    same = abs(own.red() - text.red()) + abs(own.green() - text.green()) + abs(own.blue() - text.blue()) < 60
+    if reads(own) and not same:
+        return own.name()
+    for part in (50, 60, 70, 80):                        # percent of normal text over the background
+        mix = parse_color('#' + ''.join(f'{(t * part + b * (100 - part)) // 100:02x}' for t, b in zip(
+            (text.red(), text.green(), text.blue()), (bg.red(), bg.green(), bg.blue()))))
+        if reads(mix):
+            break
+    return mix.name()
+
 class ThemeSaveDialog(QDialog):
     """Dialog for saving themes with complete metadata"""
 
-def _apply_settings(self): #vers 3
-    """Apply settings permanently and save to appfactory.settings.json"""
-    new_settings = self._get_dialog_settings()
-    old_theme = self.app_settings.current_settings["theme"]
-
-    # Update settings
-    self.app_settings.current_settings.update(new_settings)
-
-    # Save font settings if modified
-    if hasattr(self, 'font_controls'):
-        self._save_font_settings()
-
-    # Update modified colors if any
-    if hasattr(self, '_modified_colors') and self._modified_colors:
-        current_theme = self.app_settings.current_settings["theme"]
-        if current_theme in self.app_settings.themes:
-            if "colors" not in self.app_settings.themes[current_theme]:
-                self.app_settings.themes[current_theme]["colors"] = {}
-            self.app_settings.themes[current_theme]["colors"].update(self._modified_colors)
-
-    # Save settings to appfactory.settings.json
-    self.app_settings.save_settings()
-
-    # Emit signals
-    if new_settings["theme"] != old_theme:
-        self.themeChanged.emit(new_settings["theme"])
-    self.settingsChanged.emit()
-
-    QMessageBox.information(
-        self,
-        "Applied",
-        f"Settings saved to appfactory.settings.json\n\nActive theme: {new_settings['theme']}"
-    )
     def __init__(self, app_settings, current_theme_data, parent=None): #vers 1
         super().__init__(parent)
         self.app_settings = app_settings
@@ -424,9 +467,9 @@ def _apply_settings(self): #vers 3
                 "Please check file permissions and try again."
             )
 
-    def _collect_current_font_settings(self): #vers 1
+    def _collect_current_font_settings(self): #vers 2
         """Collect current font settings from app_settings.current_settings"""
-        font_ids = ['default', 'title', 'panel', 'button', 'menu', 'infobar', 'table', 'tooltip']
+        font_ids = ['default', 'title', 'panel', 'button', 'tab', 'menu', 'infobar', 'table', 'tooltip']
         fonts = {}
 
         for font_id in font_ids:
@@ -439,6 +482,8 @@ def _apply_settings(self): #vers 3
             fonts[f'{font_id}_font_family'] = family
             fonts[f'{font_id}_font_size'] = size
             fonts[f'{font_id}_font_weight'] = weight
+            for key in ('italic', 'underline'):
+                fonts[f'{font_id}_font_{key}'] = bool(self.app_settings.current_settings.get(f'{font_id}_font_{key}', False))
 
         return fonts
 
@@ -1000,6 +1045,7 @@ class XPColorPicker(QWidget): #vers 2
             'panel_entries': {'name': 'Entries Panel BG', 'h': 120, 's': 20, 'b': 97},
             'panel_filter': {'name': 'Filter Panel BG', 'h': 50, 's': 20, 'b': 98},
             'toolbar_bg': {'name': 'Toolbar Background', 'h': 0, 's': 0, 'b': 98},
+            'ribbon_bg':  {'name': 'Ribbon Background',  'h': 0, 's': 0, 'b': 98},
             'dialog_bg':  {'name': 'Dialog Background',  'h': 0, 's': 0, 'b': 99},
             'dialog_text':{'name': 'Dialog Text', 'h': 0, 's': 0, 'b': 20},
             'hero_bg': {'name': 'Hero_Background', 'h': 0, 's': 0, 'b': 20},
@@ -1348,17 +1394,21 @@ class _DraggableSwatch(QLabel): #vers 1
         drag.exec(Qt.DropAction.CopyAction)
         self._drag_start = None
 
-class ThemeColorEditor(QWidget): #vers 5
+class ThemeColorEditor(QWidget): #vers 7
     """Widget for editing individual theme colors.
     Swatch supports drag-and-drop: drag from swatch to copy colour to another row."""
     colorChanged = pyqtSignal(str, str)  # color_key, hex_color
     lockChanged = pyqtSignal(str, bool)  # color_key, is_locked
+    alphaChanged = pyqtSignal(str, int)  # color_key, 0-100
+    alphaToggled = pyqtSignal(str, bool)  # color_key, transparency on
 
-    def __init__(self, color_key, color_name, current_value, parent=None): #vers 4
+    def __init__(self, color_key, color_name, current_value, parent=None, alpha=None, alpha_on=True): #vers 6
         super().__init__(parent)
         self.color_key = color_key
         self.color_name = color_name
         self.current_value = current_value
+        self.alpha = alpha            # None = colour has no transparency
+        self.alpha_on = alpha_on      # False: value kept, colour drawn solid
         self.is_locked = False
         self.setAcceptDrops(True)
         self._setup_ui()
@@ -1382,6 +1432,20 @@ class ThemeColorEditor(QWidget): #vers 5
         name_label.setSizePolicy(_SP.Policy.Expanding, _SP.Policy.Preferred)
         layout.addWidget(name_label)
 
+        # Transparency 0-100 (background colours only; blank keeps columns aligned)
+        from PyQt6.QtWidgets import QToolButton
+        self.alpha_btn = QToolButton()
+        self.alpha_btn.setFixedSize(64, 28)
+        self.alpha_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+        if self.alpha is None:
+            self.alpha_btn.setEnabled(False)
+            self.alpha_btn.setAutoRaise(True)
+        else:
+            self.alpha_btn.setToolTip("Transparency: click to set 0-100 (100 = solid)")
+            self.alpha_btn.clicked.connect(self._pick_alpha)
+            self._show_alpha()
+        layout.addWidget(self.alpha_btn)
+
         # Color preview swatch — drag source
         self.color_preview = _DraggableSwatch(self)
         self.color_preview.setFixedSize(28, 28)
@@ -1404,6 +1468,63 @@ class ThemeColorEditor(QWidget): #vers 5
         dialog_btn.clicked.connect(self.open_color_dialog)
         layout.addWidget(dialog_btn)
         # NO addStretch() — name_label expansion handles alignment
+
+    def _show_alpha(self): #vers 2
+        """Alpha button: colour over a checkerboard at the set opacity, and the value (or off)."""
+        from PyQt6.QtGui import QPixmap, QPainter, QIcon
+        pm = QPixmap(16, 16)
+        p = QPainter(pm)
+        for y in range(0, 16, 4):
+            for x in range(0, 16, 4):
+                p.fillRect(x, y, 4, 4, QColor("#bbbbbb") if (x + y) // 4 % 2 else QColor("#ffffff"))
+        c = QColor(self.current_value if QColor(self.current_value).isValid() else "#000000")
+        c.setAlphaF(self.alpha / 100.0 if self.alpha_on else 1.0)
+        p.fillRect(0, 0, 16, 16, c)
+        p.end()
+        self.alpha_btn.setIcon(QIcon(pm))
+        self.alpha_btn.setText(f"{self.alpha}" if self.alpha_on else "off")
+
+    def set_alpha(self, value): #vers 1
+        """Set transparency 0-100 without emitting."""
+        if self.alpha is not None:
+            self.alpha = int(value)
+            self._show_alpha()
+
+    def set_alpha_on(self, on): #vers 1
+        """Transparency on / off without emitting."""
+        if self.alpha is not None:
+            self.alpha_on = bool(on)
+            self._show_alpha()
+
+    def _pick_alpha(self): #vers 2
+        """Pop-up on/off and slider 0-100 under the button; live update."""
+        from PyQt6.QtWidgets import QMenu, QWidgetAction, QSlider
+        menu = QMenu(self)
+        box = QWidget(); bl = QHBoxLayout(box); bl.setContentsMargins(8, 4, 8, 4)
+        on = QCheckBox("On"); on.setChecked(self.alpha_on)
+        on.setToolTip("Off keeps the value, colour drawn solid")
+        bl.addWidget(on)
+
+        def _toggle(v):  #vers 1
+            self.alpha_on = v
+            sl.setEnabled(v)
+            self._show_alpha()
+            self.alphaToggled.emit(self.color_key, v)
+        on.toggled.connect(_toggle)
+        sl = QSlider(Qt.Orientation.Horizontal); sl.setRange(0, 100); sl.setValue(self.alpha)
+        sl.setFixedWidth(160)
+        lbl = QLabel(f"{self.alpha}%"); lbl.setFixedWidth(40)
+        bl.addWidget(sl); bl.addWidget(lbl)
+
+        def _set(v):  #vers 1
+            lbl.setText(f"{v}%")
+            self.alpha = v
+            self._show_alpha()
+            self.alphaChanged.emit(self.color_key, v)
+        sl.valueChanged.connect(_set)
+        sl.setEnabled(self.alpha_on)
+        wa = QWidgetAction(menu); wa.setDefaultWidget(box); menu.addAction(wa)
+        menu.exec(self.alpha_btn.mapToGlobal(self.alpha_btn.rect().bottomLeft()))
 
     def dragEnterEvent(self, event): #vers 1
         """Accept colour drags from other swatches."""
@@ -1444,11 +1565,13 @@ class ThemeColorEditor(QWidget): #vers 5
             self.color_input.setStyleSheet("")
             self.lock_check.setToolTip("Unlocked - Click to lock")
 
-    def on_color_changed(self, text): #vers 1
+    def on_color_changed(self, text): #vers 2
         """Handle color input text change"""
         if text.startswith('#') and len(text) == 7:
             self.current_value = text
             self.update_preview(text)
+            if self.alpha is not None:
+                self._show_alpha()
             self.colorChanged.emit(self.color_key, text)
 
     def open_color_dialog(self): #vers 1
@@ -1482,6 +1605,19 @@ class ThemeColorEditor(QWidget): #vers 5
         self.current_value = hex_color
         self.update_preview(hex_color)
         self.colorChanged.emit(self.color_key, hex_color)
+
+    def show_theme_color(self, colors): #vers 1
+        """Show the theme's colour, or the one it follows. Not an edit: nothing is emitted."""
+        value = colors.get(self.color_key)
+        self.followed = None if value else followed_color(colors, self.color_key)
+        self.blockSignals(True)
+        self.set_color(value or self.followed)
+        self.blockSignals(False)
+
+    def edited_value(self): #vers 1
+        """Colour to save, or None while it still follows another colour."""
+        text = self.color_input.text()
+        return None if text == getattr(self, 'followed', None) else text
 
 
 class DebugActionsHelper: #vers 1
@@ -1680,8 +1816,220 @@ class DebugSettings:
         self.app_settings.save_settings()
         return self.debug_enabled
 
+# Panel effect, image and transparency keys kept in theme and settings JSON
+THEME_EFFECT_KEYS = ("color_alpha", "color_alpha_off", "panel_fill_dir", "panel_grad_dir", "panel_pattern_style",
+                     "panel_pattern_scale", "panel_effect_type",
+                     "panel_bg_image", "panel_bg_image_mode", "panel_bg_image_opacity",
+                     "panel_bg_image_all", "titlebar_opacity", "panel_opacity",
+                     "button_opacity", "widget_opacity", "tabs_opacity", "splitter_opacity",
+                     "see_through", "viewport_solid", "image_titlebar", "button_style", "progressbar_style", "progressbar_height",
+                     "glass_texture", "glass_strength", "glass_blur")
+
+# Panel effect colours: the theme's own come before the ones in the settings
+PANEL_EFFECT_COLORS = ("panel_bg", "bg_primary", "bg_secondary", "panel_fill_a", "panel_fill_b", "panel_grad_stop1",
+                       "panel_grad_stop2", "panel_grad_stop3", "panel_pattern_light", "panel_pattern_dark")
+
+_IMAGE_DIRS = []      # folders searched for relative panel image paths
+
+# Background colours that take a transparency value (Colors tab, 0-100)
+ALPHA_COLOR_KEYS = ("bg_primary", "bg_secondary", "bg_tertiary", "panel_bg", "toolbar_bg",
+                    "ribbon_bg", "button_normal", "button_text_color", "titlebar_bg", "gadgetbar_bg",
+                    "menu_bg", "selection_background", "table_row_odd", "table_row_even",
+                    "alternate_row", "panel_entries", "splitter_color_background",
+                    "scrollbar_background", "dialog_bg", "viewport_bg", "hero_bg", "window_bg",
+                    "base", "alternate_base", "panel_primary", "button_text_hover",
+                    "button_text_pressed")
+# Drawn in code (palette, painters), not only the stylesheet
+CODE_ALPHA_KEYS = ("viewport_bg", "hero_bg", "window_bg", "base", "alternate_base",
+                   "panel_primary", "button_text_hover", "button_text_pressed")
+
+BLANK_TILE = str(Path(__file__).resolve().parents[1] / 'images' / 'blanktile.png')
+_compositor = None
+
+
+def compositor_running() -> bool: #vers 1
+    """Desktop compositor present, so translucent windows show the desktop."""
+    global _compositor
+    if _compositor is None:
+        from PyQt6.QtGui import QGuiApplication
+        if QGuiApplication.platformName() != 'xcb':      # Wayland, Windows, macOS always composite
+            _compositor = True
+        else:                                           # X11: _NET_WM_CM_Sn selection has an owner
+            import ctypes
+            import ctypes.util
+            x11 = ctypes.cdll.LoadLibrary(ctypes.util.find_library('X11') or 'libX11.so.6')
+            x11.XOpenDisplay.restype = ctypes.c_void_p
+            x11.XOpenDisplay.argtypes = [ctypes.c_char_p]
+            x11.XDefaultScreen.argtypes = [ctypes.c_void_p]
+            x11.XInternAtom.restype = ctypes.c_ulong
+            x11.XInternAtom.argtypes = [ctypes.c_void_p, ctypes.c_char_p, ctypes.c_int]
+            x11.XGetSelectionOwner.restype = ctypes.c_ulong
+            x11.XGetSelectionOwner.argtypes = [ctypes.c_void_p, ctypes.c_ulong]
+            x11.XCloseDisplay.argtypes = [ctypes.c_void_p]
+            dpy = x11.XOpenDisplay(None)
+            atom = x11.XInternAtom(dpy, f"_NET_WM_CM_S{x11.XDefaultScreen(dpy)}".encode(), 0)
+            _compositor = bool(x11.XGetSelectionOwner(dpy, atom))
+            x11.XCloseDisplay(dpy)
+    return _compositor
+
+
+def panel_image(cs) -> str: #vers 1
+    """Panel image; see-through without a compositor uses the blank tile."""
+    img = cs.get('panel_bg_image', '')
+    if not img and cs.get('see_through') and not compositor_running():
+        return BLANK_TILE
+    return img
+
+
+def see_through_on(cs) -> bool: #vers 1
+    """Desktop shows through (see-through on, no image, compositor running)."""
+    return bool(cs.get('see_through')) and not panel_image(cs)
+
+
+def image_all_on(cs) -> bool: #vers 1
+    """Image behind lists, ribbons and tabs too (always for the blank tile)."""
+    return bool(panel_image(cs) and (cs.get('panel_bg_image_all') or not cs.get('panel_bg_image')))
+
+
+def panel_effect_settings(cs, colors) -> dict: #vers 1
+    """Copy of the settings with the theme's panel effect colours; ones it leaves out follow its panel colour."""
+    panel = followed_color(colors, 'panel_bg')
+    out = dict(cs)
+    for key in PANEL_EFFECT_COLORS:
+        out[key] = colors.get(key) or (colors.get('border', panel) if key == 'panel_pattern_light' else panel)
+    return out
+
+
+def parse_color(value): #vers 1
+    """QColor from '#rrggbb', a name or 'rgba(r, g, b, a)'."""
+    from PyQt6.QtGui import QColor
+    if isinstance(value, str) and value.startswith('rgba('):
+        r, g, b, a = (int(float(v)) for v in value[5:-1].split(','))
+        return QColor(r, g, b, a)
+    return QColor(value)
+
+
+# Colours a theme may leave out, and the colour each one follows
+FOLLOW_COLORS = {
+    'menu_bg': 'button_normal', 'ribbon_bg': 'toolbar_bg', 'toolbar_bg': 'bg_secondary',
+    'gadgetbar_bg': 'toolbar_bg', 'gadgetbar_text': 'text_primary', 'scrollbar_background': 'bg_secondary',
+    'dialog_bg': 'bg_primary', 'dialog_text': 'text_primary', 'panel_bg': 'bg_secondary',
+    'window_bg': 'bg_primary', 'window_text': 'text_primary', 'base': 'bg_primary',
+    'alternate_base': 'bg_secondary', 'tooltip_bg': 'bg_secondary', 'tooltip_text': 'text_primary',
+    'button_text_color': 'text_primary', 'button_text_hover': 'button_text_color',
+    'button_text_pressed': 'button_text_color', 'splitter_color_background': 'border',
+}
+
+
+def followed_color(colors, key) -> str: #vers 1
+    """Colour shown for a key the theme leaves out."""
+    while not colors.get(key):
+        if key not in FOLLOW_COLORS:
+            return '#ffffff'
+        key = FOLLOW_COLORS[key]
+    return colors[key]
+
+
+def combo_arrow_file(color: str, up: bool = False) -> str: #vers 2
+    """SVG down (or up) arrow in color, cached; path for ::down-arrow / ::up-arrow."""
+    c = QColor(color)
+    hexc = c.name() if c.isValid() else '#888888'
+    folder = Path.home() / '.cache' / 'imgfactory'
+    path = folder / f"combo_arrow_{'up_' if up else ''}{hexc[1:]}.svg"
+    shape = "M1 7 L5 3 L9 7" if up else "M1 3 L5 7 L9 3"
+    if not path.exists():
+        folder.mkdir(parents=True, exist_ok=True)
+        path.write_text('<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10" viewBox="0 0 10 10">'
+                        f'<path d="{shape}" fill="none" stroke="{hexc}" stroke-width="1.6" '
+                        'stroke-linecap="round" stroke-linejoin="round"/></svg>')
+    return path.as_posix()
+
+
+def color_alpha(cs, key): #vers 1
+    """Transparency 0-100 set and switched on for key, else None."""
+    a = (cs.get('color_alpha') or {}).get(key)
+    if a is None or a >= 100 or key not in ALPHA_COLOR_KEYS or key in cs.get('color_alpha_off', []):
+        return None
+    return max(0, int(a))
+
+
+def color_css(cs, key, value: str) -> str: #vers 1
+    """'#rrggbb' as rgba() when key has transparency on."""
+    a = color_alpha(cs, key)
+    if a is None or not (isinstance(value, str) and value.startswith('#') and len(value) == 7):
+        return value
+    r, g, b = (int(value[i:i + 2], 16) for i in (1, 3, 5))
+    return f"rgba({r}, {g}, {b}, {round(a * 2.55)})"
+
+
+def apply_color_alpha(colors, alpha, off=()): #vers 2
+    """Copy of colors with transparent keys as rgba(); alpha = {key: 0-100}; off keys stay solid."""
+    out = dict(colors)
+    for key, a in (alpha or {}).items():
+        val = out.get(key)
+        if key in ALPHA_COLOR_KEYS and key not in off and a < 100 and isinstance(val, str) \
+                and val.startswith('#') and len(val) == 7:
+            r, g, b = (int(val[i:i + 2], 16) for i in (1, 3, 5))
+            out[key] = f"rgba({r}, {g}, {b}, {round(max(0, a) * 2.55)})"
+    return out
+
+
+def resolve_panel_image(path): #vers 1
+    """Absolute path of a panel image; relative paths look in settings/themes folders."""
+    if not path or os.path.isabs(path):
+        return path
+    for d in _IMAGE_DIRS:
+        cand = os.path.join(str(d), path)
+        if os.path.isfile(cand):
+            return cand
+    return path
+
+
+def store_panel_image(path, folder): #vers 1
+    """Copy a panel image into folder/images; return 'images/<name>' (or '' when none)."""
+    import shutil
+    src = resolve_panel_image(path)
+    if not src or not os.path.isfile(src):
+        return path or ''
+    dst_dir = Path(folder) / 'images'
+    dst_dir.mkdir(parents=True, exist_ok=True)
+    dst = dst_dir / os.path.basename(src)
+    if Path(src).resolve() != dst.resolve():
+        shutil.copy2(src, dst)
+    return f"images/{dst.name}"
+
+
+class PaletteKeeper(QObject): #vers 1
+    """Puts the theme palette back when the desktop (Plasma) replaces it."""
+    _one = None
+
+    def __init__(self, app): #vers 1
+        super().__init__(app)
+        self.palette = None
+        app.installEventFilter(self)
+
+    @classmethod
+    def keep(cls, app, palette): #vers 1
+        """Set palette now and after any outside change."""
+        if cls._one is None or sip.isdeleted(cls._one):
+            cls._one = cls(app)
+        cls._one.palette = palette
+        cls._one._restore()
+
+    def _restore(self): #vers 1
+        app = QApplication.instance()
+        if app is not None and app.palette() != self.palette:
+            app.setPalette(self.palette)
+
+    def eventFilter(self, obj, event): #vers 1
+        """Wait for the change to finish, then restore."""
+        if event.type() == QEvent.Type.ApplicationPaletteChange and obj is self.parent():
+            QTimer.singleShot(0, self._restore)
+        return False
+
+
 class AppSettings:
-    def __init__(self, settings_file="appfactory.settings.json"): #vers 3
+    def __init__(self, settings_file="appfactory.settings.json"): #vers 7
         """Initialize application settings with Windows compatibility"""
         current_file_dir = Path(__file__).parent
 
@@ -1692,6 +2040,22 @@ class AppSettings:
         else:
             self.themes_dir = current_file_dir / "themes"
             self.settings_file = current_file_dir / settings_file
+
+        # Exe build: settings/ beside the exe; bundled file is the default.
+        # Self-contained here as this master file is synced to all tool repos.
+        import sys
+        if getattr(sys, 'frozen', False):
+            import shutil
+            portable_dir = Path(sys.executable).resolve().parent / 'settings'
+            portable_dir.mkdir(parents=True, exist_ok=True)
+            portable = portable_dir / settings_file
+            if not portable.exists() and self.settings_file.exists():
+                shutil.copyfile(self.settings_file, portable)
+                bundled_imgs = self.settings_file.parent / 'images'
+                if bundled_imgs.is_dir():
+                    shutil.copytree(bundled_imgs, portable_dir / 'images', dirs_exist_ok=True)
+            self.settings_file = portable
+        _IMAGE_DIRS[:] = [self.settings_file.parent, self.themes_dir]
 
         # FIXED: Windows-compatible default paths using Path objects
         if os.name == 'nt':  # Windows
@@ -1785,8 +2149,15 @@ class AppSettings:
             'copper_light':              '#b87333',
             'copper_dark':               '#7a4a1a',
             'panel_bg_image':            '',
-            'panel_bg_image_mode':       0,
+            'panel_bg_image_mode':       5,           # across window: one even image
             'panel_bg_image_opacity':    100,
+            'panel_bg_image_all':        False,
+            'see_through':               False,       # no image: desktop shows through
+            'glass_texture':             'None',      # texture over see-through windows (appsys_glass)
+            'glass_strength':            40,
+            'glass_blur':                True,        # ask KWin to blur behind see-through windows
+            'viewport_solid':            True,        # viewports / canvases never bleed through
+            'image_titlebar':            0,           # 0 panels + titlebar, 1 panels only, 2 titlebar only
             'button_style':              'flat',
             'progressbar_style':         'system',
             'progressbar_fill':          '#4a7a9b',
@@ -1824,10 +2195,27 @@ class AppSettings:
         self.weapons_folder = self.current_settings.get('weapons_folder', self.default_settings['weapons_folder'])
 
 
-    def _generate_stylesheet(self, colors): #vers 2
-        """Generate stylesheet from colors dict - shared by both classes"""
+    def _generate_stylesheet(self, colors): #vers 13
+        """Generate stylesheet from colors dict - shared by both classes.
+        Colour transparency (current_settings color_alpha) becomes rgba()."""
         if not colors:
             return ""
+        colors = dict(colors)
+        # Fallback colours resolved first so their own transparency applies
+        _bg2 = colors.get('bg_secondary', '#f5f5f5')
+        colors.setdefault('menu_bg', colors.get('button_normal', _bg2))   # menus match buttons
+        colors['scrollbar_background'] = colors.get('scrollbar_background') or _bg2
+        colors['dialog_bg'] = colors.get('dialog_bg') or colors.get('bg_primary', '#ffffff')
+        colors['toolbar_bg'] = colors.get('toolbar_bg') or _bg2
+        colors['ribbon_bg'] = colors.get('ribbon_bg') or colors['toolbar_bg']
+        colors['gadgetbar_bg'] = colors.get('gadgetbar_bg') or colors['toolbar_bg']
+        _alpha = dict(getattr(self, 'current_settings', {}).get('color_alpha', {}))
+        _off = set(getattr(self, 'current_settings', {}).get('color_alpha_off', []))
+        if 'titlebar_bg' in _alpha:                       # title bar is drawn in gadgetbar_bg
+            _alpha['gadgetbar_bg'] = _alpha['titlebar_bg']
+        colors = apply_color_alpha(colors, _alpha, _off)
+        from apps.methods.app_fonts import font_css, global_fonts
+        tab_font_css = font_css(global_fonts(getattr(self, 'current_settings', {}) or {})['tab'])   # App Settings > Fonts > Tab
 
         # Extract all colors
         bg_primary = colors.get('bg_primary', '#ffffff')
@@ -1836,6 +2224,7 @@ class AppSettings:
         panel_bg = colors.get('panel_bg', colors.get('bg_secondary', '#f0f0f0'))
         panel_primary = colors.get('panel_primary', panel_bg)  # card surface, falls back to panel_bg
         text_primary = colors.get('text_primary', '#000000')
+        combo_arrow = combo_arrow_file(text_primary)          # combo arrow follows theme text
         text_secondary = colors.get('text_secondary', '#666666')
         text_accent = colors.get('text_accent', '#0066cc')
         accent_primary = colors.get('accent_primary', '#0078d4')
@@ -1845,9 +2234,7 @@ class AppSettings:
         # Handle style — 4 types: line, gradient, dots, invisible
         cs = getattr(self, 'current_settings', {})
         _hstyle = colors.get('handle_style', cs.get('handle_style', 'line'))
-        _hcol   = colors.get('handle_color',
-                    colors.get('splitter_color_background',
-                        cs.get('handle_color', border)))
+        _hcol   = colors.get('splitter_color_background') or colors.get('handle_color') or border
         _hsize  = colors.get('handle_size',   cs.get('handle_size',   '4'))
         _hide_docked = cs.get('handle_hide_docked', False)
         if _hide_docked:
@@ -1874,8 +2261,8 @@ class AppSettings:
         button_hover = colors.get('button_hover', '#d0d0d0')
         button_pressed = colors.get('button_pressed', '#b0b0b0')
         button_text   = colors.get('button_text_color',   text_primary)
-        button_text_h = colors.get('button_text_hover',   text_primary)
-        button_text_p = colors.get('button_text_pressed', text_primary)
+        button_text_h = colors.get('button_text_hover',   button_text)
+        button_text_p = colors.get('button_text_pressed', button_text)
         selection_bg   = colors.get('selection_background', '#0078d4')
         selection_text = colors.get('selection_text', '#ffffff')
         menu_hl_bg     = colors.get('menu_highlight_bg',   selection_bg)
@@ -1884,7 +2271,7 @@ class AppSettings:
 
         # System ui - overrides
         # Derive sensible defaults from bg_primary so light themes stay light
-        from PyQt6.QtGui import QColor as _QC
+        _QC = parse_color                               # rgba() from colour transparency
         _is_light = _QC(bg_primary).lightness() > 128
         window_bg = colors.get('window_bg') or bg_primary
         # If saved window_bg is dark but theme is light, override with bg_primary
@@ -1900,13 +2287,14 @@ class AppSettings:
         tooltip_bg = colors.get('tooltip_bg') or bg_secondary
         tooltip_text = colors.get('tooltip_text') or text_primary
         placeholder_text = colors.get('placeholder_text', '#888888' if _is_light else '#aaaaaa')
-        disabled_text = colors.get('disabled_text', '#999999' if _is_light else '#777777')
+        disabled_text = _disabled_color(colors)
 
         # Additional colors
         success = colors.get('success', '#4caf50')
         warning = colors.get('warning', '#ff9800')
         error = colors.get('error', '#f44336')
         toolbar_bg = colors.get('toolbar_bg', bg_secondary)
+        ribbon_bg = colors.get('ribbon_bg', toolbar_bg)
         gadgetbar_bg   = colors.get('gadgetbar_bg',   toolbar_bg)
         gadgetbar_text = colors.get('gadgetbar_text',  text_primary)
         panel_entries = colors.get('panel_entries', bg_tertiary)
@@ -1996,10 +2384,12 @@ class AppSettings:
 
         QPushButton:hover {{
             background-color: {button_hover};
+            color: {button_text_h};
         }}
 
         QPushButton:pressed {{
             background-color: {button_pressed};
+            color: {button_text_p};
         }}
 
         /* QTableWidget and QTableView styling */
@@ -2063,13 +2453,13 @@ class AppSettings:
             color: {text_secondary};
             margin-bottom: 0px;
             margin-right: 2px;
+            {tab_font_css}
         }}
 
         QTabBar::tab:selected {{
             background-color: {bg_primary};
             color: {text_primary};
             border-bottom: 3px solid {accent_primary};
-            font-weight: bold;
         }}
 
         QTabBar::tab:hover:!selected {{
@@ -2091,8 +2481,16 @@ class AppSettings:
         }}
 
         QComboBox::drop-down {{
+            subcontrol-origin: padding;
+            subcontrol-position: top right;
+            width: 16px;
             border: none;
-            padding-right: 4px;
+        }}
+
+        QComboBox::down-arrow {{
+            image: url("{combo_arrow}");
+            width: 10px;
+            height: 10px;
         }}
 
         QSpinBox, QDoubleSpinBox {{
@@ -2101,6 +2499,100 @@ class AppSettings:
             border-radius: 4px;
             padding: 4px;
             color: {text_primary};
+        }}
+        QSpinBox::up-button, QDoubleSpinBox::up-button {{
+            subcontrol-origin: border;
+            subcontrol-position: top right;
+            width: 18px;
+            background-color: {button_normal};
+            border-left: 1px solid {border};
+            border-top-right-radius: 4px;
+        }}
+        QSpinBox::down-button, QDoubleSpinBox::down-button {{
+            subcontrol-origin: border;
+            subcontrol-position: bottom right;
+            width: 18px;
+            background-color: {button_normal};
+            border-left: 1px solid {border};
+            border-bottom-right-radius: 4px;
+        }}
+        QSpinBox::up-button:hover, QDoubleSpinBox::up-button:hover,
+        QSpinBox::down-button:hover, QDoubleSpinBox::down-button:hover {{
+            background-color: {button_hover};
+        }}
+        QSpinBox::up-arrow, QDoubleSpinBox::up-arrow {{
+            image: url("{combo_arrow_file(text_primary, up=True)}");
+            width: 8px;
+            height: 8px;
+        }}
+        QSpinBox::down-arrow, QDoubleSpinBox::down-arrow {{
+            image: url("{combo_arrow_file(text_primary)}");
+            width: 8px;
+            height: 8px;
+        }}
+
+        QToolButton {{
+            background-color: {button_normal};
+            color: {text_primary};
+            border: 1px solid {border};
+            border-radius: 4px;
+            padding: 1px;
+        }}
+        QToolBar QToolButton {{
+            padding: 0px;
+        }}
+        QToolButton#qt_toolbar_ext_button {{
+            background: transparent;
+            border: none;
+            padding: 0px;
+        }}
+        QToolButton:hover, QToolBar QToolButton:hover {{
+            background-color: {button_hover};
+        }}
+        QToolButton:pressed, QToolButton:checked,
+        QToolBar QToolButton:pressed, QToolBar QToolButton:checked {{
+            background-color: {button_pressed};
+            border-color: {accent_primary};
+        }}
+        QToolButton:disabled {{
+            color: {disabled_text};
+        }}
+
+        QSlider::groove:horizontal {{
+            height: 4px;
+            background-color: {border};
+            border-radius: 2px;
+        }}
+        QSlider::groove:vertical {{
+            width: 4px;
+            background-color: {border};
+            border-radius: 2px;
+        }}
+        QSlider::sub-page:horizontal, QSlider::add-page:vertical {{
+            background-color: {accent_primary};
+            border-radius: 2px;
+        }}
+        QSlider::handle {{
+            background-color: {button_normal};
+            border: 2px solid {text_primary};
+            border-radius: 7px;
+        }}
+        QSlider::handle:horizontal {{
+            width: 10px;
+            margin: -5px 0;
+        }}
+        QSlider::handle:vertical {{
+            height: 10px;
+            margin: 0 -5px;
+        }}
+        QSlider::handle:hover {{
+            background-color: {button_hover};
+        }}
+
+        QMainWindow::separator {{
+            background-color: {_hcol};
+            width: 5px;
+            height: 5px;
         }}
 
         QLineEdit {{
@@ -2203,8 +2695,8 @@ class AppSettings:
         }}
 
         QMenu {{
-            background-color: {bg_secondary};
-            color: {text_primary};
+            background-color: {colors.get('menu_bg', bg_secondary)};
+            color: {_readable_text(colors.get('menu_bg', bg_secondary), text_primary)};
             border: 1px solid {border};
         }}
         QMenu::item {{
@@ -2221,7 +2713,7 @@ class AppSettings:
         }}
 
         QToolBar {{
-            background-color: {toolbar_bg};
+            background-color: {ribbon_bg};
             border: 1px solid {border};
             spacing: 3px;
         }}
@@ -2237,7 +2729,7 @@ class AppSettings:
         }}
 
         QScrollBar:vertical {{
-            background-color: {bg_secondary};
+            background-color: {colors['scrollbar_background']};
             width: 12px;
             border: none;
             margin: 0px;
@@ -2262,7 +2754,7 @@ class AppSettings:
         }}
 
         QScrollBar:horizontal {{
-            background-color: {bg_secondary};
+            background-color: {colors['scrollbar_background']};
             height: 12px;
             border: none;
             margin: 0px;
@@ -2307,30 +2799,22 @@ class AppSettings:
         btn_hover  = colors.get('button_hover',  '#d0d0d0')
         btn_press  = colors.get('button_pressed','#b0b0b0')
         from PyQt6.QtGui import QColor as _QC
-        _c = _QC(btn_normal)
-        _light = _c.lighter(140).name()
-        _dark  = _c.darker(130).name()
-
-        _btn_bg = {
-            'gradient_h':  f'background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {_light},stop:1 {_dark});',
-            'gradient_v':  f'background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {_light},stop:1 {_dark});',
-            'gradient_45': f'background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {_light},stop:0.5 {btn_normal},stop:1 {_dark});',
-            'banded':      f'background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {_light},stop:0.25 white,stop:0.30 {_light},stop:0.31 {btn_normal},stop:1 {_dark});',
-            'bump':        f'background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 {_light},stop:1 {_dark});',
-            'amiga_wb':    f'background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 white,stop:0.15 {_light},stop:0.85 {_dark},stop:1 black);',
-            'half_shine':  f'background: qlineargradient(x1:0,y1:0,x2:0,y2:1,stop:0 white,stop:0.48 {_light},stop:0.49 {btn_normal},stop:1 {btn_normal});',
-        }.get(btn_style, f'background-color: {btn_normal};')
-
         if btn_style not in ('flat', 'zen', 'indented', 'shadow_dark'):
             stylesheet += f"""
-        QPushButton:!flat {{
-            {_btn_bg}
+        QPushButton:!flat, QToolButton, QComboBox {{
+            {button_bg_css(btn_style, btn_normal)}
         }}
         """
 
         #   Progress bar
         pb_style = cs.get('progressbar_style', 'system')
-        if pb_style != 'system':
+        if pb_style == 'system':
+            stylesheet += f"""
+        QProgressBar {{
+            color: {_progress_text(selection_bg, base, text_primary)};
+        }}
+        """
+        else:
             pb_fill  = cs.get('progressbar_fill',   '#4a7a9b')
             pb_bg    = cs.get('progressbar_bg',      bg_primary)
             pb_text  = cs.get('progressbar_text',    text_primary)
@@ -2361,6 +2845,20 @@ class AppSettings:
         }}
         """
 
+        #   Disabled controls, after every other colour
+        stylesheet += f"""
+        QPushButton:disabled, QToolButton:disabled, QComboBox:disabled, QSpinBox:disabled, QDoubleSpinBox:disabled,
+        QLineEdit:disabled, QTextEdit:disabled, QPlainTextEdit:disabled, QCheckBox:disabled, QRadioButton:disabled,
+        QLabel:disabled, QTabBar::tab:disabled, QMenu::item:disabled {{
+            color: {disabled_text};
+        }}
+        QMenu::item:disabled:selected {{
+            background-color: transparent;
+        }}
+        """
+
+        from apps.methods.ui_sizes import size_stylesheet
+        stylesheet += size_stylesheet()                 # App Settings > Sizes
         return stylesheet
 
 
@@ -2421,43 +2919,13 @@ class AppSettings:
         return self.default_settings.copy()
 
 
-    def _load_all_themes(self): #vers 2
-        """Load all theme files from apps.themes.directory - Windows compatible"""
-        themes = {}
-        try:
-            if self.themes_dir.exists():
-                for theme_file in self.themes_dir.glob("*.json"):
-                    try:
-                        # FIXED: Use explicit encoding for Windows
-                        with open(theme_file, 'r', encoding='utf-8') as f:
-                            theme_data = json.load(f)
-                            theme_name = theme_file.stem
-                            themes[theme_name] = theme_data
-                            print(f"  Loaded: {theme_file.name}")
-                    except Exception as e:
-                        print(f"  Error loading {theme_file.name}: {e}")
-            else:
-                print(f"Themes directory not found: {self.themes_dir}")
-        except Exception as e:
-            print(f"Error accessing themes directory: {e}")
-
-        if not themes:
-            print("No themes loaded from files, using built-in themes")
-            themes = self._get_builtin_themes()
-        else:
-            print(f"Successfully loaded {len(themes)} themes from files")
-            builtin = self._get_builtin_themes()
-            for name, data in builtin.items():
-                if name not in themes:
-                    themes[name] = data
-                    print(f"   Added built-in fallback: {name}")
-
-        return themes
-
-    def save_settings(self):
-        """Save current settings to file"""
+    def save_settings(self): #vers 2
+        """Save current settings to file; panel image copied beside it (images/)."""
         try:
             self.settings_file.parent.mkdir(parents=True, exist_ok=True)  # ADD THIS LINE
+            if self.current_settings.get('panel_bg_image'):
+                self.current_settings['panel_bg_image'] = store_panel_image(
+                    self.current_settings['panel_bg_image'], self.settings_file.parent)
             with open(self.settings_file, 'w', encoding='utf-8') as f:  # ADD encoding='utf-8'
                 json.dump(self.current_settings, f, indent=2, ensure_ascii=False)  # ADD ensure_ascii=False
             print(f"Settings saved to: {self.settings_file}")
@@ -2511,7 +2979,7 @@ class AppSettings:
             "show_emoji_in_buttons": False,
             # Path remembering settings (from your existing file)
             "remember_img_output_path": True,
-            "last_img_output_path": "/home/x2",
+            "last_img_output_path": "",
             "remember_import_path": True,
             "last_import_path": "",
             "remember_export_path": True,
@@ -2563,7 +3031,7 @@ class AppSettings:
 
             # NEW: Path remembering settings (from your updated file)
             "remember_img_output_path": True,
-            "last_img_output_path": "/home/x2",
+            "last_img_output_path": "",
             "remember_import_path": True,
             "last_import_path": "",
             "remember_export_path": True,
@@ -2583,6 +3051,8 @@ class AppSettings:
 
         self.themes = self._load_all_themes()
         self.current_settings = self.load_settings()
+        from apps.methods.ui_sizes import set_overrides
+        set_overrides(self.current_settings.get('ui_sizes', {}))   # global height rules
 
 
     def _get_builtin_themes(self): #vers 2
@@ -2849,6 +3319,15 @@ class AppSettings:
             print(f"Error saving theme {theme_name}: {e}")
             return False
 
+    def apply_theme_effects(self, theme_key): #vers 3
+        """Copy a theme's panel effect, image and transparency keys into current settings."""
+        theme = self.themes.get(theme_key, {})
+        for key in THEME_EFFECT_KEYS:
+            if key in theme:
+                self.current_settings[key] = theme[key]
+        self.current_settings["color_alpha"] = dict(theme.get("color_alpha", {}))
+        self.current_settings["color_alpha_off"] = list(theme.get("color_alpha_off", []))
+
     def save_theme(self, theme_name, theme_data): #vers 2
         """Save theme data to JSON file in themes directory"""
         try:
@@ -2928,7 +3407,7 @@ class AppSettings:
         return {}
 
 
-    def get_theme_colors(self, theme_name=None): #vers 4
+    def get_theme_colors(self, theme_name=None): #vers 6
         """Get colors for specified theme with complete fallback support"""
         if theme_name is None:
             theme_name = self.current_settings.get("theme", "IMG_Factory")
@@ -2988,6 +3467,21 @@ class AppSettings:
                 'handle_color': '#cccccc',
                 'handle_size': '4',
             }
+
+            # Bars a theme does not define follow its own panel colours, not the light defaults
+            for bar, src in (('toolbar_bg', 'bg_secondary'), ('gadgetbar_bg', 'bg_secondary'),
+                             ('gadgetbar_text', 'text_primary')):
+                if bar not in colors and colors.get(src):
+                    colors[bar] = colors[src]
+
+            # Dark theme carrying a near-white bar (light default saved into it): use panel colour
+            from PyQt6.QtGui import QColor as _QC
+            if colors.get('bg_primary') and _QC(colors['bg_primary']).lightness() < 110:
+                for bar in ('toolbar_bg', 'ribbon_bg', 'gadgetbar_bg'):
+                    if colors.get(bar) and _QC(colors[bar]).lightness() > 215:
+                        colors[bar] = colors.get('bg_secondary') or colors['bg_primary']
+                if colors.get('menu_bg') and _QC(colors['menu_bg']).lightness() > 215:
+                    del colors['menu_bg']                    # same leftover: follow the buttons again
 
             # Merge defaults with theme colors (theme colors take priority)
             for key, value in defaults.items():
@@ -3055,7 +3549,7 @@ class AppSettings:
         }
 
 
-    def get_ui_color(self, key: str): #vers 1
+    def get_ui_color(self, key: str): #vers 2
         """Return a QColor for a theme key. Use this instead of hardcoding QColor values.
         Keys: viewport_bg, viewport_text, bg_primary, bg_secondary, text_primary,
               text_secondary, accent_primary, border, error, success, warning, etc.
@@ -3065,7 +3559,11 @@ class AppSettings:
             colors = self.get_theme_colors()
             hex_val = colors.get(key)
             if hex_val:
-                return QColor(hex_val)
+                col = QColor(hex_val)
+                a = color_alpha(self.current_settings, key) if key in CODE_ALPHA_KEYS else None
+                if a is not None:                       # Colors tab transparency
+                    col.setAlphaF(a / 100.0)
+                return col
         except Exception:
             pass
         # Safe fallbacks for the most critical keys
@@ -3090,10 +3588,63 @@ class AppSettings:
         return fallbacks.get(key, QColor(128, 128, 128))
 
 
-    def get_stylesheet(self): #vers 4
-        """Generate complete stylesheet for current theme"""
+    def get_stylesheet(self): #vers 9
+        """Generate complete stylesheet for current theme; app palette follows it."""
         colors = self.get_theme_colors()
-        return self._generate_stylesheet(colors)
+        self._apply_app_palette(colors)
+        return self.stylesheet_for(colors)
+
+    def stylesheet_for(self, colors): #vers 1
+        """Complete stylesheet for a set of colours; the app is not changed."""
+        from apps.methods.ui_style import amiga_gadget_css, bevel_css
+        cur = getattr(self, 'current_settings', {})
+        return self._generate_stylesheet(colors) + bevel_css(colors, cur) + amiga_gadget_css(colors, cur)
+
+    def _apply_app_palette(self, colors): #vers 4
+        """App QPalette from the theme, so palette(mid) / palette(base) ... in
+        widget stylesheets and painters match it. Put back if the desktop replaces it."""
+        app = QApplication.instance()
+        if app is not None and colors:
+            PaletteKeeper.keep(app, self.palette_for(colors))
+
+    def palette_for(self, colors): #vers 1
+        """QPalette for a set of theme colours."""
+        from PyQt6.QtGui import QColor, QPalette
+        app = QApplication.instance()
+        cs = getattr(self, 'current_settings', {})
+        def c(*keys):
+            for k in keys:
+                v = colors.get(k)
+                if isinstance(v, str) and v.startswith('#'):
+                    col = QColor(v)
+                    a = color_alpha(cs, k) if k in CODE_ALPHA_KEYS else None
+                    if a is not None:                   # window / base transparency
+                        col.setAlphaF(a / 100.0)
+                    return col
+            return None
+        R = QPalette.ColorRole
+        roles = {R.Window: c('window_bg', 'bg_primary'), R.WindowText: c('window_text', 'text_primary'),
+                 R.Base: c('base', 'bg_secondary'), R.AlternateBase: c('alternate_base', 'bg_tertiary'),
+                 R.Text: c('text_primary'), R.Button: c('button_normal', 'bg_secondary'),
+                 R.ButtonText: c('button_text_color', 'text_primary'),
+                 R.Highlight: c('selection_background', 'accent_primary'),
+                 R.HighlightedText: c('selection_text', 'text_primary'),
+                 R.Mid: c('border'), R.Dark: c('border'), R.Light: c('bg_tertiary', 'bg_secondary'),
+                 R.Midlight: c('bg_tertiary', 'bg_secondary'), R.Shadow: c('border'),
+                 R.PlaceholderText: c('placeholder_text', 'text_secondary'),
+                 R.ToolTipBase: c('tooltip_bg', 'bg_secondary'), R.ToolTipText: c('tooltip_text', 'text_primary'),
+                 R.Link: c('accent_primary'), R.BrightText: c('text_accent', 'text_primary')}
+        if hasattr(R, 'Accent'):                        # Qt 6.6 on: progress bars
+            roles[R.Accent] = roles[R.Highlight]
+        pal = QPalette(app.palette())
+        for role, col in roles.items():
+            if col is not None:
+                pal.setColor(role, col)
+        disabled = QColor(_disabled_color(colors))
+        if disabled is not None:
+            for role in (R.WindowText, R.Text, R.ButtonText):
+                pal.setColor(QPalette.ColorGroup.Disabled, role, disabled)
+        return pal
 
 
     def _darken_color(self, hex_color, factor=0.8): #keep
@@ -3150,36 +3701,134 @@ class AppSettings:
 
 
 
-class AppPanelEffect: #vers 1
+class AppPanelEffect: #vers 2
     """Mixin installed on QWidget panels to draw fill/gradient/pattern
     effects from app_settings. Install with AppPanelEffect.install(widget, settings)."""
 
+    _filter = None
+    _alive = {}                                          # id -> widget, wrappers kept alive
+
     @staticmethod
-    def install(widget, app_settings, effect_type="auto"): #vers 1
-        """Install panel effect paintEvent on widget.
-        effect_type: 'fill'|'gradient'|'pattern'|'auto' (reads panel_effect key)
-        """
+    def install(widget, app_settings, effect_type="auto"): #vers 3
+        """Hook panel effect painting onto widget via a shared event filter.
+        Works on widgets that already painted (instance paintEvent patches did not)."""
+        key = id(widget)
+        if key not in AppPanelEffect._alive:                 # keep wrapper so attrs persist
+            AppPanelEffect._alive[key] = widget
+            widget.destroyed.connect(lambda _=None, k=key: AppPanelEffect._alive.pop(k, None))
         widget._app_settings_ref = app_settings
         widget._panel_effect_type = effect_type
+        if getattr(widget, '_panel_effect_installed', False):
+            return
+        if AppPanelEffect._filter is None:
+            from PyQt6.QtCore import QObject, QEvent
+            from PyQt6.QtWidgets import QApplication
 
-        original_paint = widget.__class__.paintEvent if hasattr(widget.__class__, 'paintEvent') else None
+            class _PanelEffectFilter(QObject): #vers 1
+                """Paint the widget normally, then the panel effect on top."""
+                def eventFilter(self, obj, ev): #vers 2
+                    if ev.type() != QEvent.Type.Paint:
+                        return False
+                    if getattr(obj, '_panel_under_tint', None) is not None:
+                        AppPanelEffect._draw_under(obj)       # image + tint, content paints on top
+                        return False
+                    if getattr(obj, '_panel_effect_installed', False):
+                        type(obj).paintEvent(obj, ev)
+                        AppPanelEffect._draw_effect(obj, ev)
+                        return True
+                    return False
 
-        def _panel_paint(self_w, event):
-            if original_paint:
-                original_paint(self_w, event)
-            AppPanelEffect._draw_effect(self_w, event)
-
-        # Only patch if not already patched
-        if not getattr(widget, '_panel_effect_installed', False):
-            import types
-            widget.paintEvent = types.MethodType(_panel_paint, widget)
-            widget._panel_effect_installed = True
+            AppPanelEffect._filter = _PanelEffectFilter(QApplication.instance())
+        widget.installEventFilter(AppPanelEffect._filter)
+        widget._panel_effect_installed = True
 
     @staticmethod
-    def _draw_effect(widget, event): #vers 1
+    def install_under(widget, styled, app_settings): #vers 3
+        """Image behind a list/toolbar/tab page: widget made transparent, its own
+        colour laid over the image as a tint. styled = widget carrying the stylesheet."""
+        from PyQt6.QtGui import QColor
+        if getattr(widget, '_panel_under_tint', None) is None:
+            role = widget.backgroundRole()
+            widget._panel_under_tint = QColor(widget.palette().color(role))
+            widget._panel_under_styled = styled
+            styled._panel_under_ss = styled.styleSheet()
+            styled.setProperty('panelUnder', True)          # selector hits this widget only
+            own = styled._panel_under_ss
+            if own.strip() and '{' not in own:              # bare declarations: give them a selector
+                own = '*[panelUnder="true"] { ' + own + ' }'
+            styled.setStyleSheet(own + '\n*[panelUnder="true"] { background: transparent; }')
+            widget.setAutoFillBackground(False)
+            AppPanelEffect.install(widget, app_settings)
+            widget._panel_effect_installed = False      # under mode only
+        widget._app_settings_ref = app_settings
+        widget.update()
+
+    @staticmethod
+    def remove_under(widget): #vers 2
+        """Undo install_under: original stylesheet back, no image."""
+        styled = getattr(widget, '_panel_under_styled', None)
+        if styled is not None:
+            styled.setProperty('panelUnder', False)
+            styled.setStyleSheet(getattr(styled, '_panel_under_ss', ''))
+        widget._panel_under_tint = None
+        widget.update()
+
+    @staticmethod
+    def _draw_under(widget): #vers 6
+        """Image then the widget's colour as a tint at Transparency opacity;
+        see-through (no image): the tint alone, desktop shows behind."""
+        from PyQt6.QtGui import QPainter, QColor
+        from PyQt6.QtWidgets import QToolBar, QTabBar, QSplitterHandle, QStackedWidget
+        cs = getattr(widget, '_app_settings_ref', None) or {}
+        if not isinstance(cs, dict):
+            cs = getattr(cs, 'current_settings', {})
+        if not widget.isVisible() or widget.width() <= 0 or widget.height() <= 0:
+            return
+        p = QPainter()
+        if not p.begin(widget):
+            return
+        try:
+            r = widget.rect()
+            tint = QColor(widget._panel_under_tint)
+            key = ('titlebar_opacity' if widget.objectName() == 'titlebar' else
+                   'widget_opacity' if isinstance(widget, QToolBar) else
+                   'splitter_opacity' if isinstance(widget, QSplitterHandle) else
+                   'tabs_opacity' if isinstance(widget, (QTabBar, QStackedWidget)) else
+                   'panel_opacity')
+            alpha = max(0, min(100, cs.get(key, 100))) / 100.0
+            if panel_image(cs):
+                p.fillRect(r, tint)
+                if AppPanelEffect._paint_image(p, r, cs, widget):
+                    tint.setAlphaF(alpha)
+                    p.fillRect(r, tint)
+            else:                                      # see-through: tint only
+                tint.setAlphaF(alpha * tint.alphaF())
+                p.fillRect(r, tint)
+            if widget.isWindow():                      # glass texture over the whole window
+                from apps.utils.depends.appsys_glass import paint_glass
+                paint_glass(p, r, cs.get('glass_texture', 'None'), cs.get('glass_strength', 40) / 100)
+        finally:
+            p.end()
+
+    @staticmethod
+    def _title_rect(widget): #vers 1
+        """Title area of a group box, else None."""
+        from PyQt6.QtWidgets import QGroupBox, QStyle, QStyleOptionGroupBox
+        if not isinstance(widget, QGroupBox) or not widget.title():
+            return None
+        opt = QStyleOptionGroupBox()
+        widget.initStyleOption(opt)
+        area = widget.style().subControlRect(QStyle.ComplexControl.CC_GroupBox, opt,
+                                             QStyle.SubControl.SC_GroupBoxLabel, widget)
+        if widget.isCheckable():
+            area = area.united(widget.style().subControlRect(QStyle.ComplexControl.CC_GroupBox, opt,
+                                                             QStyle.SubControl.SC_GroupBoxCheckBox, widget))
+        return area.adjusted(-3, 0, 3, 0)
+
+    @staticmethod
+    def _draw_effect(widget, event): #vers 4
         """Draw the panel effect on top of the widget background."""
-        from PyQt6.QtGui import QPainter, QColor, QLinearGradient, QPen
-        from PyQt6.QtCore import QPointF, Qt
+        from PyQt6.QtGui import QPainter, QRegion
 
         cs = getattr(widget, '_app_settings_ref', None)
         if not cs:
@@ -3188,7 +3837,8 @@ class AppPanelEffect: #vers 1
             cs = getattr(cs, 'current_settings', {})
 
         effect = cs.get('panel_effect_type', 'none')
-        if effect == 'none' or not effect:
+        image = panel_image(cs)
+        if (effect == 'none' or not effect) and not image:
             return
 
         # Guard against painting a widget that isn't currently paintable -
@@ -3207,6 +3857,9 @@ class AppPanelEffect: #vers 1
             return   # widget not paintable right now — skip silently
         p.setRenderHint(QPainter.RenderHint.Antialiasing, False)
         r = widget.rect()
+        title = AppPanelEffect._title_rect(widget)
+        if title is not None:                           # keep the group title readable
+            p.setClipRegion(QRegion(r).subtracted(QRegion(title)))
 
         try:
             if effect == 'fill':
@@ -3215,6 +3868,8 @@ class AppPanelEffect: #vers 1
                 AppPanelEffect._paint_gradient(p, r, cs)
             elif effect == 'pattern':
                 AppPanelEffect._paint_pattern(p, r, cs)
+            if image:
+                AppPanelEffect._paint_image(p, r, cs, widget)
         except Exception:
             pass
         finally:
@@ -3310,6 +3965,57 @@ class AppPanelEffect: #vers 1
         g.setColorAt(0, s1); g.setColorAt(0.5, s2); g.setColorAt(1, s3)
         p.fillRect(r, g)
 
+    _pixmap_cache = {}
+
+    @staticmethod
+    def _paint_image(p, r, cs, widget=None): #vers 5
+        """Panel background image (tiled/stretched/centred/fit/fill, or one image
+        across the whole window) at blend opacity; True if drawn."""
+        from PyQt6.QtGui import QPixmap
+        from PyQt6.QtCore import Qt, QPoint
+        path = resolve_panel_image(panel_image(cs))
+        if not path:
+            return False
+        px = AppPanelEffect._pixmap_cache.get(path)
+        if px is None:
+            px = QPixmap(path)
+            AppPanelEffect._pixmap_cache[path] = px
+        if px.isNull():
+            return False
+        mode = cs.get('panel_bg_image_mode', 5) if cs.get('panel_bg_image') else 0   # blank tile: tiled
+        p.save()
+        p.setOpacity(cs.get('panel_bg_image_opacity', 100) / 100.0)
+        if mode == 5 and widget is not None:   # Across window: one image, panels show their part
+            win = widget.window()
+            key = (path, win.width(), win.height())
+            sc = AppPanelEffect._pixmap_cache.get(key)
+            if sc is None:
+                sc = px.scaled(win.size(), Qt.AspectRatioMode.KeepAspectRatioByExpanding,
+                               Qt.TransformationMode.SmoothTransformation)
+                AppPanelEffect._pixmap_cache = {k: v for k, v in AppPanelEffect._pixmap_cache.items()
+                                                if not isinstance(k, tuple)}
+                AppPanelEffect._pixmap_cache[key] = sc
+            off = widget.mapTo(win, QPoint(0, 0))
+            p.setClipRect(r)
+            p.drawPixmap(-off.x() + (win.width() - sc.width()) // 2,
+                         -off.y() + (win.height() - sc.height()) // 2, sc)
+        elif mode == 0:     # Tiled
+            p.drawTiledPixmap(r, px)
+        elif mode == 1:     # Stretched
+            p.drawPixmap(r, px)
+        elif mode == 2:     # Centred
+            p.drawPixmap(r.left() + (r.width() - px.width()) // 2,
+                         r.top() + (r.height() - px.height()) // 2, px)
+        else:               # 3 Scaled fit, 4 Scaled fill (5 in previews)
+            aspect = (Qt.AspectRatioMode.KeepAspectRatio if mode == 3
+                      else Qt.AspectRatioMode.KeepAspectRatioByExpanding)
+            sc = px.scaled(r.size(), aspect, Qt.TransformationMode.SmoothTransformation)
+            p.setClipRect(r)
+            p.drawPixmap(r.left() + (r.width() - sc.width()) // 2,
+                         r.top() + (r.height() - sc.height()) // 2, sc)
+        p.restore()
+        return True
+
     @staticmethod
     def _paint_pattern(p, r, cs): #vers 1
         from PyQt6.QtGui import QColor, QPen, QBrush
@@ -3349,15 +4055,51 @@ class AppPanelEffect: #vers 1
                 p.drawRect(r.left(), r.top()+row*scale, r.width(), scale)
 
 
-def apply_panel_effects(window, app_settings): #vers 3
+def _theme_dock_separators(window, app_settings): #vers 1
+    """Dock dividers in the theme's splitter colour (their own stylesheet beats the app's)."""
+    colors = app_settings.get_theme_colors()
+    bar = colors.get('splitter_color_background') or colors.get('handle_color') or colors.get('border', '#cccccc')
+    css = (f"QMainWindow::separator {{ background: {bar}; width: 8px; height: 8px; }} "
+           f"QMainWindow::separator:hover {{ background: {colors.get('accent_primary', bar)}; }}")
+    for mw in window.findChildren(QMainWindow):
+        if hasattr(mw, '_grip_docks') and mw.styleSheet() != css:
+            mw.setStyleSheet(css)
+
+
+def apply_panel_effects(window, app_settings): #vers 12
     """Walk a window's panels and apply the current panel effect to each.
-    Skips: AppSettings dialog itself.
+    Also: translucent buttons and see-through windows. Skips the settings dialog.
     """
-    from PyQt6.QtWidgets import QGroupBox, QFrame
+    from PyQt6.QtWidgets import QGroupBox, QFrame, QAbstractScrollArea
+    mw = getattr(window, 'main_window', None)
+    if (window.isWindow() and mw is not None and mw is not window and hasattr(mw, 'main_tab_widget')
+            and not getattr(window, '_panel_fx_deferred', False)):
+        from PyQt6.QtCore import QTimer                 # docked workshop not in its tab yet:
+        window._panel_fx_deferred = True
+        QTimer.singleShot(0, lambda w=window: apply_panel_effects(w.window(), app_settings))
+        return                                          # apply once it sits in the main window
+    _theme_dock_separators(window, app_settings)
     cs = app_settings.current_settings
     effect = cs.get('panel_effect_type', 'none')
+    image_all = image_all_on(cs)
+    tb_mode = cs.get('image_titlebar', 0)
+    bars = _titlebars(window)
+    see = see_through_on(cs)
+    if 'Settings' not in type(window).__name__ and 'Dialog' not in type(window).__name__:
+        if see:
+            _apply_image_under(window, cs, True)        # tints captured before containers clear
+        _apply_see_through(window, cs, see)
+        _apply_button_alpha(window, app_settings, image_all or see)
+        if see:
+            return
 
-    if effect == 'none':
+    if effect == 'none' and not panel_image(cs):
+        from PyQt6.QtWidgets import QWidget
+        _apply_image_under(window, cs, False)
+        for w in window.findChildren(QWidget):          # repaint panels that had an effect
+            if getattr(w, '_panel_effect_installed', False):
+                w._panel_effect_installed = False
+                w.update()
         return
 
     # Don't apply panel effects to the settings dialog itself
@@ -3365,28 +4107,21 @@ def apply_panel_effects(window, app_settings): #vers 3
     if 'Settings' in window_class or 'Dialog' in window_class:
         return
 
-    # Merge theme colors into cs so _paint_fill can read panel_bg/bg_primary
-    # (these live in the theme JSON, not in current_settings)
-    try:
-        theme_colors = app_settings.get_theme_colors()
-        if theme_colors:
-            # Only add keys not already in cs (cs values take priority)
-            for key in ('panel_bg', 'bg_primary', 'bg_secondary'):
-                if key not in cs and key in theme_colors:
-                    cs = dict(cs)  # shallow copy so we don't mutate saved settings
-                    cs[key] = theme_colors[key]
-    except Exception:
-        pass
+    cs = panel_effect_settings(cs, app_settings.get_theme_colors() or {})
 
     for widget in window.findChildren(QGroupBox):
         parent = widget.parent()
         skip = False
-        while parent:
+        while parent and parent is not window:            # the window itself was checked above
             if 'Settings' in type(parent).__name__ or 'Dialog' in type(parent).__name__:
                 skip = True
                 break
             parent = parent.parent() if hasattr(parent, 'parent') else None
         if skip:
+            continue
+        if tb_mode == 2:                                  # titlebar only
+            widget._panel_effect_installed = False
+            widget.update()
             continue
         widget._app_settings_ref = cs  # pass merged cs
         AppPanelEffect.install(widget, cs)
@@ -3397,10 +4132,250 @@ def apply_panel_effects(window, app_settings): #vers 3
                                     'dp5_bitmaps_panel', 'dp5_brushcolors_panel',
                                     'dp5_imagepalette_panel', 'dp5_userpalette_panel'):
             continue
+        if isinstance(widget, QAbstractScrollArea):      # painted via viewport, not the frame
+            continue
         if widget.frameStyle() & QFrame.Shape.StyledPanel.value:
+            is_bar = widget in bars
+            if not (tb_mode == 0 or (tb_mode == 1 and not is_bar) or (tb_mode == 2 and is_bar)):
+                widget._panel_effect_installed = False   # excluded by titlebar option
+                widget.update()
+                continue
             widget._app_settings_ref = cs
             AppPanelEffect.install(widget, cs)
             widget.update()
+
+    _apply_image_under(window, cs, image_all_on(cs))
+
+
+_VIEW_WORDS = ('Viewport', 'View', 'Canvas', 'Preview', 'Grid', 'Gauge')
+
+
+def _is_view(w, solid=True): #vers 2
+    """True inside a 3D view; with solid also any 2D viewport / canvas (keeps its paint)."""
+    from PyQt6.QtWidgets import QScrollArea
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    while w is not None:
+        name = type(w).__name__
+        if isinstance(w, QOpenGLWidget):
+            return True
+        if not solid:
+            w = w.parent()
+            continue
+        if not name.startswith('Q') and any(k in name for k in _VIEW_WORDS):
+            return True
+        if isinstance(w, QScrollArea) and w.widget() is not None:
+            inner = type(w.widget()).__name__              # scroll area around a canvas
+            if not inner.startswith('Q') and any(k in inner for k in _VIEW_WORDS):
+                return True
+        w = w.parent()
+    return False
+
+
+def _titlebars(window): #vers 2
+    """Title bars: widgets named 'titlebar' and each workshop's top toolbar."""
+    from PyQt6.QtWidgets import QWidget
+    bars = [f for f in window.findChildren(QWidget) if f.objectName() == 'titlebar']
+    for w in [window] + window.findChildren(QWidget):
+        tb = w.__dict__.get('_workshop_toolbar')
+        if isinstance(tb, QWidget) and tb not in bars:
+            bars.append(tb)
+    return bars
+
+
+def _gl_workshop_roots(top): #vers 1
+    """Docked workshops holding a GL view (Map, Model...): kept solid, GL ghosts when translucent."""
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    roots = set()
+    for gl in top.findChildren(QOpenGLWidget):
+        w = gl.parentWidget()
+        while w is not None and w is not top:
+            if type(w).__name__.endswith('Workshop') and not w.isWindow():
+                roots.add(w)
+                break
+            w = w.parentWidget()
+    return roots
+
+
+def _apply_see_through(window, cs, on): #vers 6
+    """Containers transparent and the top window translucent with its own tint:
+    desktop shows through (no image). Viewports and docked GL workshops stay opaque."""
+    from PyQt6.QtWidgets import (QWidget, QFrame, QMainWindow, QSplitter, QStackedWidget,
+                                 QDockWidget, QScrollArea, QTabWidget, QGroupBox)
+    from PyQt6.QtCore import Qt
+    containers = (QWidget, QFrame, QMainWindow, QSplitter, QStackedWidget,
+                  QDockWidget, QScrollArea, QTabWidget, QGroupBox)
+    solid = cs.get('viewport_solid', True)
+    top = window.window()
+    roots = _gl_workshop_roots(top)
+    for r in roots:
+        r.setAutoFillBackground(on)                     # solid theme window colour under it
+    for w in [top] + top.findChildren(QWidget):
+        want = on and not any(w is r or r.isAncestorOf(w) for r in roots)
+        if type(w) in containers and not _is_view(w, solid) and bool(w.property('seeThrough')) != want:
+            w.setProperty('seeThrough', want)
+            w.style().unpolish(w); w.style().polish(w)
+    if on:
+        AppPanelEffect.install_under(top, top, cs)      # window base tint (Panels opacity)
+    elif getattr(top, '_panel_under_tint', None) is not None:
+        AppPanelEffect.remove_under(top)
+    rule = '\n*[seeThrough="true"] { background: transparent; }'
+    ss = top.styleSheet().replace(rule, '')
+    top.setStyleSheet(ss + rule if on else ss)
+    if top.testAttribute(Qt.WidgetAttribute.WA_TranslucentBackground) != on:
+        top.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground, on)
+        if top.isVisible() and top.isWindow():         # native window must be recreated: hiding keeps
+            geo = top.geometry()                       # the old one, without an alpha channel
+            top.hide()
+            top.destroy()                              # new native window, with the alpha channel
+            top.create()
+            top.show(); top.setGeometry(geo)
+    _keep_blur(top, on and cs.get('glass_blur', True))
+
+
+class _BlurKeeper(QObject): #vers 1
+    """Asks KWin again for blur each time the window is shown (a new native window forgets)."""
+
+    def eventFilter(self, obj, event): #vers 1
+        from PyQt6.QtCore import QEvent
+        if event.type() == QEvent.Type.Show and getattr(obj, '_glass_blur_on', False):
+            from apps.utils.depends.appsys_glass import request_blur
+            request_blur(obj, True)
+        return False
+
+
+def _keep_blur(top, on): #vers 1
+    """Blur behind a see-through window, now and whenever it is shown again."""
+    from apps.utils.depends.appsys_glass import request_blur
+    if not top.isWindow() or getattr(top, '_glass_blur_on', False) == on:
+        return
+    top._glass_blur_on = on
+    if getattr(top, '_glass_blur_keeper', None) is None:
+        top._glass_blur_keeper = _BlurKeeper(top)
+        top.installEventFilter(top._glass_blur_keeper)
+    if top.isVisible():
+        request_blur(top, on)
+
+
+BUTTON_STYLES_CSS = ('gradient_h', 'gradient_v', 'gradient_45', 'banded', 'bump', 'amiga_wb', 'half_shine',
+                     'glass', 'soft', 'raised', 'inset', 'outline', 'pill')
+
+
+def button_bg_css(style: str, normal: str, alpha: float = 1.0) -> str: #vers 2
+    """Button background / border CSS for a button style; alpha for see-through windows."""
+    from PyQt6.QtGui import QColor
+    c = parse_color(normal)                         # may be rgba() from colour transparency
+    alpha *= c.alphaF()
+    def r(q): #vers 1
+        return f"rgba({q.red()},{q.green()},{q.blue()},{round(alpha * 255)})"
+    lt, dk, w, k = r(c.lighter(140)), r(c.darker(130)), r(QColor('white')), r(QColor('black'))
+    n, soft = r(c), r(c.lighter(115))
+    lin = 'qlineargradient(x1:0,y1:0,x2:0,y2:1,'
+    return {
+        'gradient_h':  f'background: qlineargradient(x1:0,y1:0,x2:1,y2:0,stop:0 {lt},stop:1 {dk});',
+        'gradient_v':  f'background: {lin}stop:0 {lt},stop:1 {dk});',
+        'gradient_45': f'background: qlineargradient(x1:0,y1:0,x2:1,y2:1,stop:0 {lt},stop:0.5 {n},stop:1 {dk});',
+        'banded':      f'background: {lin}stop:0 {lt},stop:0.25 {w},stop:0.30 {lt},stop:0.31 {n},stop:1 {dk});',
+        'bump':        f'background: {lin}stop:0 {lt},stop:1 {dk});',
+        'amiga_wb':    f'background: {lin}stop:0 {w},stop:0.15 {lt},stop:0.85 {dk},stop:1 {k});',
+        'half_shine':  f'background: {lin}stop:0 {w},stop:0.48 {lt},stop:0.49 {n},stop:1 {n});',
+        'glass':       f'background: {lin}stop:0 {lt},stop:0.5 {n},stop:0.51 {dk},stop:1 {n});',
+        'soft':        f'background: {lin}stop:0 {soft},stop:1 {n});',
+        'raised':      f'background-color: {n}; border: 2px outset {c.lighter(150).name()};',
+        'inset':       f'background-color: {r(c.darker(115))}; border: 2px inset {c.darker(160).name()};',
+        'outline':     f'background-color: transparent; border: 1px solid {c.lighter(170).name()};',
+        'pill':        f'background-color: {n}; border-radius: 12px; padding: 2px 12px;',
+    }.get(style, f'background-color: {n};')
+
+
+def _apply_button_alpha(window, app_settings, on): #vers 2
+    """Buttons drawn at the Buttons transparency so the image / desktop shows (button style kept)."""
+    import re
+    from PyQt6.QtGui import QColor
+    cs = app_settings.current_settings
+    tc = app_settings.get_theme_colors() or {}
+    a = max(0, min(100, cs.get('button_opacity', 100))) / 100.0
+    def rgba(key, fallback, alpha): #vers 1
+        c = QColor(tc.get(key, fallback))
+        return f"rgba({c.red()}, {c.green()}, {c.blue()}, {round(alpha * 255)})"
+    ss = re.sub(r'/\*btn-alpha\*/.*?/\*btn-alpha-end\*/', '', window.styleSheet(), flags=re.S)
+    if on and a < 1.0:
+        style = cs.get('button_style', 'flat')
+        base = (button_bg_css(style, tc.get('button_normal', '#3c3c46'), a) if style in BUTTON_STYLES_CSS
+                else f"background-color: {rgba('button_normal', '#3c3c46', a)};")
+        ss += ("/*btn-alpha*/ QPushButton:!flat { %s } "
+               "QPushButton:hover { background-color: %s; } "
+               "QPushButton:pressed { background-color: %s; } /*btn-alpha-end*/"
+               % (base, rgba('button_hover', '#50505a', min(1.0, a + 0.2)),
+                  rgba('button_pressed', '#28282e', min(1.0, a + 0.3))))
+    window.setStyleSheet(ss)
+
+
+def _apply_image_under(window, cs, on): #vers 7
+    """Panel image behind lists, ribbons, tab bars/pages, splitters and plain panels (tinted),
+    or removed when off. GL viewports are left alone."""
+    from PyQt6.QtWidgets import (QAbstractScrollArea, QToolBar, QTabWidget, QStackedWidget,
+                                 QTabBar, QSplitter, QFrame)
+    from PyQt6.QtOpenGLWidgets import QOpenGLWidget
+    solid = cs.get('viewport_solid', True)
+    targets = []
+    for view in window.findChildren(QAbstractScrollArea):
+        vp = view.viewport()
+        if vp is not None and not isinstance(vp, QOpenGLWidget) and not _is_view(view, solid):
+            targets.append((vp, view))
+    targets += [(tb, tb) for tb in window.findChildren(QToolBar)]
+    for tw in window.findChildren(QTabWidget):
+        st = tw.findChild(QStackedWidget)
+        if st is not None:
+            targets.append((st, st))
+    targets += [(tb, tb) for tb in window.findChildren(QTabBar)]
+    for sp in window.findChildren(QSplitter):
+        for i in range(1, sp.count()):
+            h = sp.handle(i)
+            if h is not None:
+                targets.append((h, h))
+    in_view = lambda w: _is_view(w, solid)               # viewports / canvases keep their paint
+    see = see_through_on(cs)
+    bars = _titlebars(window)
+    for fr in window.findChildren(QFrame):                # plain panels; viewports keep their own paint
+        if in_view(fr) or fr.objectName() == 'gadgetbar' or fr in bars:
+            continue
+        if type(fr) is QFrame and (see or not (fr.frameStyle() & QFrame.Shape.StyledPanel.value)):
+            targets.append((fr, fr))
+    tb_mode = cs.get('image_titlebar', 0)             # 0 panels + titlebar, 1 panels, 2 titlebar
+    if tb_mode == 1:
+        keep = [t for t in targets if not any(t[0] is b or b.isAncestorOf(t[0]) for b in bars)]
+        for t, _st in targets:
+            if (t, _st) not in keep and getattr(t, '_panel_under_tint', None) is not None:
+                AppPanelEffect.remove_under(t)
+        targets = keep
+    elif tb_mode == 2:
+        drop = targets
+        targets = []
+        if not on:
+            targets = drop
+        else:
+            for t, _st in drop:                         # clear any earlier non-titlebar tint
+                if getattr(t, '_panel_under_tint', None) is not None:
+                    AppPanelEffect.remove_under(t)
+    if tb_mode in (0, 2):
+        targets += [(b, b) for b in bars]               # Titlebar transparency slider
+    elif not on or tb_mode == 1:
+        for b in bars:
+            if getattr(b, '_panel_under_tint', None) is not None:
+                AppPanelEffect.remove_under(b)
+    for target, styled in targets:
+        w, skip = styled.parent(), False
+        while w is not None:
+            if 'Settings' in type(w).__name__ or 'Dialog' in type(w).__name__:
+                skip = True
+                break
+            w = w.parent()
+        if skip:
+            continue
+        if on:
+            AppPanelEffect.install_under(target, styled, cs)
+        elif getattr(target, '_panel_under_tint', None) is not None:
+            AppPanelEffect.remove_under(target)
 
 
 class PanelPreviewWidget(QWidget): #vers 1
@@ -3639,45 +4614,12 @@ class PanelPreviewWidget(QWidget): #vers 1
         p.fillRect(r, g)
         self._label(p, r, "Copper Effect Preview")
 
-    def _draw_image(self, p, r, cs):
-        from PyQt6.QtGui import QColor, QPixmap
-        from PyQt6.QtCore import Qt
-        path = cs.get("panel_bg_image", "")
-        opacity = cs.get("panel_bg_image_opacity", 100) / 100.0
-        if path:
-            try:
-                px = QPixmap(path)
-                if not px.isNull():
-                    mode = cs.get("panel_bg_image_mode", 0)
-                    p.setOpacity(opacity)
-                    if mode == 0:   # Tiled
-                        p.drawTiledPixmap(r, px)
-                    elif mode == 1: # Stretched
-                        p.drawPixmap(r, px)
-                    elif mode == 2: # Centred
-                        x = r.left() + (r.width() - px.width()) // 2
-                        y = r.top() + (r.height() - px.height()) // 2
-                        p.drawPixmap(x, y, px)
-                    elif mode == 3: # Scaled fit
-                        scaled = px.scaled(r.size(),
-                            Qt.AspectRatioMode.KeepAspectRatio,
-                            Qt.TransformationMode.SmoothTransformation)
-                        x = r.left() + (r.width() - scaled.width()) // 2
-                        y = r.top() + (r.height() - scaled.height()) // 2
-                        p.drawPixmap(x, y, scaled)
-                    elif mode == 4: # Scaled fill
-                        scaled = px.scaled(r.size(),
-                            Qt.AspectRatioMode.KeepAspectRatioByExpanding,
-                            Qt.TransformationMode.SmoothTransformation)
-                        p.drawPixmap(r.left(), r.top(), scaled)
-                    p.setOpacity(1.0)
-                    self._label(p, r, "Image Preview")
-                    return
-            except Exception:
-                pass
-        # No image — show placeholder
+    def _draw_image(self, p, r, cs): #vers 2
         from PyQt6.QtGui import QColor
-        p.fillRect(r, QColor("#2a2a2a"))
+        p.fillRect(r, QColor(cs.get("bg_primary", "#2a2a2a")))
+        if AppPanelEffect._paint_image(p, r, cs):
+            self._label(p, r, "Image Preview")
+            return
         p.setPen(QColor("#888888"))
         p.drawText(r, 0x84, "No image selected")  # AlignCenter|AlignVCenter
 
@@ -3724,7 +4666,7 @@ class PanelPreviewWidget(QWidget): #vers 1
         f = QFont("Arial", 14, QFont.Weight.Bold)
         p.setFont(f)
         from PyQt6.QtCore import Qt
-        AppBuildLabel = (f"{app_name} - Build {App_build}")
+        AppBuildLabel = (f"{App_name} - Build {App_build}")
         p.drawText(r.adjusted(16,0,0,0), Qt.AlignmentFlag.AlignVCenter, AppBuildLabel)
         p.setPen(QColor("#aaaacc"))
         f2 = QFont("Arial", 8)
@@ -3741,15 +4683,19 @@ class PanelPreviewWidget(QWidget): #vers 1
         p.setFont(QFont("Arial", 7))
         p.drawText(r.adjusted(4, 0, -4, -2), Qt.AlignmentFlag.AlignBottom, text)
 
-class SettingsDialog(QDialog): #vers 15
+class SettingsDialog(AppsysWinMixin, AppsysUIMixin, AppsysLogicMixin, AppsysPanelTestMixin,
+                     AppsysDemoMixin, AppsysGalleryMixin, AppsysGadgetsMixin, AppsysPlasmaMixin,
+                     AppsysGlassMixin, DockPanelsMixin, QDialog): #vers 22
     """Settings dialog for theme and preference management"""
 
     themeChanged = pyqtSignal(str)  # theme_name
     settingsChanged = pyqtSignal()
 
-    def __init__(self, app_settings, parent=None, main_window=None): #vers 6
+    def __init__(self, app_settings, parent=None, main_window=None): #vers 8
         """Initialize settings dialog"""
         super().__init__(parent)
+        from apps.methods.edge_cursor import install_edge_cursor_reset
+        install_edge_cursor_reset()                      # resize arrow never sticks
 
         # Store main_window ref — may differ from parent (e.g. docked workshop)
         self.main_window = main_window or parent
@@ -3813,6 +4759,7 @@ class SettingsDialog(QDialog): #vers 15
         self.setFont(default_font)
         self.title_font = QFont("Arial", 14)
         self.panel_font = QFont("Arial", 10)
+        self.section_title_font = self.panel_font   # dock pane titles
         self.button_font = QFont("Arial", 10)
         self.infobar_font = QFont("Courier New", 9)
 
@@ -3836,6676 +4783,13 @@ class SettingsDialog(QDialog): #vers 15
         self._load_current_settings()
 
 
-    def _apply_quick_theme(self, theme_name: str):
-        """Apply quick theme with animation effect"""
-        self.demo_theme_combo.setCurrentText(theme_name)
-        self._apply_demo_theme(theme_name)
-
-        # Animate button click
-        sender = self.sender()
-        if sender:
-            original_text = sender.text()
-            sender.setText(f"Applied!")
-            QTimer.singleShot(1000, lambda: sender.setText(original_text))
-
-
-    def _apply_dialog_window_mode(self): #vers 1
-        """Apply custom window gadgets to dialog if enabled"""
-        use_custom = self.app_settings.current_settings.get("use_custom_gadgets", False)
-
-        if use_custom:
-            self.setWindowFlags(Qt.WindowType.FramelessWindowHint | Qt.WindowType.Dialog)
-
-
-    def _get_resize_corner(self, pos): #vers 2
-        """Determine which corner is under mouse position"""
-        size = self.corner_size
-        w = self.width()
-        h = self.height()
-
-        # Top-left corner
-        if pos.x() < size and pos.y() < size:
-            return "top-left"
-
-        # Top-right corner
-        if pos.x() > w - size and pos.y() < size:
-            return "top-right"
-
-        # Bottom-left corner
-        if pos.x() < size and pos.y() > h - size:
-            return "bottom-left"
-
-        # Bottom-right corner
-        if pos.x() > w - size and pos.y() > h - size:
-            return "bottom-right"
-
-        return None
-
-
-    def _handle_corner_resize(self, global_pos): #vers 2
-        """Handle window resizing from corners"""
-        if not self.resize_corner or not self.drag_position:
-            return
-
-        delta = global_pos - self.drag_position
-        geometry = self.initial_geometry
-
-        min_width = 800
-        min_height = 600
-
-        # Calculate new geometry based on corner
-        if self.resize_corner == "top-left":
-            # Move top-left corner
-            new_x = geometry.x() + delta.x()
-            new_y = geometry.y() + delta.y()
-            new_width = geometry.width() - delta.x()
-            new_height = geometry.height() - delta.y()
-
-            if new_width >= min_width and new_height >= min_height:
-                self.setGeometry(new_x, new_y, new_width, new_height)
-
-        elif self.resize_corner == "top-right":
-            # Move top-right corner
-            new_y = geometry.y() + delta.y()
-            new_width = geometry.width() + delta.x()
-            new_height = geometry.height() - delta.y()
-
-            if new_width >= min_width and new_height >= min_height:
-                self.setGeometry(geometry.x(), new_y, new_width, new_height)
-
-        elif self.resize_corner == "bottom-left":
-            # Move bottom-left corner
-            new_x = geometry.x() + delta.x()
-            new_width = geometry.width() - delta.x()
-            new_height = geometry.height() + delta.y()
-
-            if new_width >= min_width and new_height >= min_height:
-                self.setGeometry(new_x, geometry.y(), new_width, new_height)
-
-        elif self.resize_corner == "bottom-right":
-            # Move bottom-right corner
-            new_width = geometry.width() + delta.x()
-            new_height = geometry.height() + delta.y()
-
-            if new_width >= min_width and new_height >= min_height:
-                self.resize(new_width, new_height)
-
-
-    def _update_titlebar_icons(self): #vers 2
-        """Update titlebar icons when theme changes"""
-        if not hasattr(self, 'custom_titlebar') and not hasattr(self, 'dialog_titlebar'):
-            return
-
-        # Clear icon cache and recreate provider
-        if hasattr(self, 'icons'):
-            self.icons.clear_cache()
-
-        # Force refresh all titlebar button icons
-        titlebar = getattr(self, 'custom_titlebar', None) or getattr(self, 'dialog_titlebar', None)
-        if titlebar:
-            for button in titlebar.findChildren(QPushButton):
-                tooltip = button.toolTip()
-                if tooltip == "Settings":
-                    button.setIcon(self.icons.settings_icon(force_refresh=True))
-                elif tooltip == "Minimize":
-                    button.setIcon(self.icons.minimize_icon(force_refresh=True))
-                elif tooltip == "Maximize":
-                    if self.isMaximized():
-                        button.setIcon(self.icons.restore_icon(force_refresh=True))
-                    else:
-                        button.setIcon(self.icons.maximize_icon(force_refresh=True))
-                elif tooltip == "Close":
-                    button.setIcon(self.icons.close_icon(force_refresh=True))
-
-
-    def _get_resize_direction(self, pos): #vers 1
-        """Determine resize direction based on mouse position"""
-        rect = self.rect()
-        margin = self.resize_margin
-
-        left = pos.x() < margin
-        right = pos.x() > rect.width() - margin
-        top = pos.y() < margin
-        bottom = pos.y() > rect.height() - margin
-
-        if left and top:
-            return "top-left"
-        elif right and top:
-            return "top-right"
-        elif left and bottom:
-            return "bottom-left"
-        elif right and bottom:
-            return "bottom-right"
-        elif left:
-            return "left"
-        elif right:
-            return "right"
-        elif top:
-            return "top"
-        elif bottom:
-            return "bottom"
-
-        return None
-
-
-    def _update_cursor(self, direction): #vers 1
-        """Update cursor based on resize direction"""
-        if direction == "top" or direction == "bottom":
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
-        elif direction == "left" or direction == "right":
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif direction == "top-left" or direction == "bottom-right":
-            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        elif direction == "top-right" or direction == "bottom-left":
-            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-        else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-
-
-    def _handle_resize(self, global_pos): #vers 1
-        """Handle window resizing"""
-        if not self.resize_direction or not self.drag_position:
-            return
-
-        delta = global_pos - self.drag_position
-        geometry = self.frameGeometry()
-
-        min_width = 800
-        min_height = 600
-
-        # Handle horizontal resizing
-        if "left" in self.resize_direction:
-            new_width = geometry.width() - delta.x()
-            if new_width >= min_width:
-                geometry.setLeft(geometry.left() + delta.x())
-        elif "right" in self.resize_direction:
-            new_width = geometry.width() + delta.x()
-            if new_width >= min_width:
-                geometry.setRight(geometry.right() + delta.x())
-
-        # Handle vertical resizing
-        if "top" in self.resize_direction:
-            new_height = geometry.height() - delta.y()
-            if new_height >= min_height:
-                geometry.setTop(geometry.top() + delta.y())
-        elif "bottom" in self.resize_direction:
-            new_height = geometry.height() + delta.y()
-            if new_height >= min_height:
-                geometry.setBottom(geometry.bottom() + delta.y())
-
-        self.setGeometry(geometry)
-        self.drag_position = global_pos
-
-
-    def resizeEvent(self, event): #vers 2
-        '''Keep resize grip in bottom-right corner'''
-        super().resizeEvent(event)
-        if hasattr(self, 'size_grip'):
-            self.size_grip.move(self.width() - 16, self.height() - 16)
-
-
-    def mousePressEvent(self, event): #vers 3
-        """Handle mouse press for dragging and resizing"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.resize_corner = self._get_resize_corner(event.pos())
-
-            if self.resize_corner:
-                self.resizing = True
-                self.drag_position = event.globalPosition().toPoint()
-                self.initial_geometry = self.geometry()
-            elif self._is_on_draggable_area(event.pos()):
-                # Use startSystemMove for Wayland compatibility
-                try:
-                    self.windowHandle().startSystemMove()
-                except Exception:
-                    self.dragging = True
-                    self.drag_position = (event.globalPosition().toPoint()
-                                          - self.frameGeometry().topLeft())
-
-            event.accept()
-
-
-    def mouseMoveEvent(self, event): #vers 2
-        """Handle mouse move for dragging, resizing, and hover effects"""
-        if event.buttons() == Qt.MouseButton.LeftButton:
-            if self.resizing and self.resize_corner:
-                self._handle_corner_resize(event.globalPosition().toPoint())
-            elif self.dragging:
-                self.move(event.globalPosition().toPoint() - self.drag_position)
-            event.accept()
-        else:
-            # Update hover state and cursor
-            corner = self._get_resize_corner(event.pos())
-            if corner != self.hover_corner:
-                self.hover_corner = corner
-                self.update()  # Trigger repaint for hover effect
-            self._update_cursor(corner)
-
-
-    def mouseReleaseEvent(self, event): #vers 2
-        """Handle mouse release"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.dragging = False
-            self.resizing = False
-            self.resize_corner = None
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-            event.accept()
-
-
-    def mouseDoubleClickEvent(self, event): #vers 2
-        """Handle double-click on toolbar to maximize/restore"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self._is_on_draggable_area(event.pos()):
-                self._toggle_maximize()
-                event.accept()
-            else:
-                super().mouseDoubleClickEvent(event)
-
-
-    def _toggle_maximize(self): #vers 2
-        """Toggle window maximize state"""
-        if self.isMaximized():
-            self.showNormal()
-        else:
-            self.showMaximized()
-
-
-    def _is_on_draggable_area(self, pos): #vers 4
-        """Check if position is on the draggable titlebar area.
-        Works for both CustomWindow (self.toolbar) and SettingsDialog
-        (self.dialog_titlebar). Returns True if pos is inside the titlebar
-        but NOT over any button — i.e. the stretch/label area.
-        """
-        # Find the titlebar widget — toolbar for main window, dialog_titlebar for dialog
-        titlebar = (getattr(self, 'toolbar', None) or
-                    getattr(self, 'dialog_titlebar', None) or
-                    getattr(self, 'custom_titlebar', None))
-        if not titlebar:
-            return False
-
-        titlebar_rect = titlebar.geometry()
-        if not titlebar_rect.contains(pos):
-            return False
-
-        # Convert to titlebar-local coordinates
-        local_pos = titlebar.mapFrom(self, pos)
-
-        # Collect all child buttons — any click NOT on a button is draggable
-        from PyQt6.QtWidgets import QPushButton, QComboBox, QCheckBox
-        for child in titlebar.findChildren(QPushButton):
-            if child.geometry().contains(local_pos):
-                return False
-        for child in titlebar.findChildren(QComboBox):
-            if child.geometry().contains(local_pos):
-                return False
-
-        return True
-        for btn in buttons_to_check:
-            btn_global_rect = btn.geometry()
-            btn_rect = btn_global_rect.translated(toolbar_rect.topLeft())
-            if btn_rect.contains(pos):
-                return False  # On a button, not draggable
-
-        return True  # On empty stretch area, draggable
-
-
-    def _create_ui(self): #vers 8
-        """Create the settings dialog UI — restructured tabs"""
-        layout = QVBoxLayout(self)
-        layout.setContentsMargins(0, 0, 0, 0)
-        layout.setSpacing(0)
-
-        self._original_theme = self.app_settings.current_settings.get("theme", "App_Factory")
-
-        # Apply theme stylesheet immediately — FramelessWindowHint dialogs
-        # don't inherit from QApplication so we must set it explicitly.
-        try:
-            _ss = self.app_settings.get_stylesheet()
-            self.setStyleSheet(_ss)
-            # Debug: confirm colour being applied
-            _theme = self.app_settings.current_settings.get('theme','?')
-            _tc = self.app_settings.get_theme_colors(_theme) or {}
-            print(f"[SettingsDialog] theme={_theme} "
-                  f"bg={_tc.get('bg_primary','?')} text={_tc.get('text_primary','?')} "
-                  f"dialog_bg={_tc.get('dialog_bg','MISSING')} "
-                  f"dialog_text={_tc.get('dialog_text','MISSING')}")
-        except Exception as _sse:
-            print(f"[SettingsDialog] stylesheet error: {_sse}")
-
-        # Settings dialog always has its own titlebar — [Menu] [Settings] | title | [i] [—] [□] [✕]
-        # This makes it draggable on both X11 and Wayland, and consistent regardless of ui_mode.
-        try:
-            self.setWindowFlags(Qt.WindowType.FramelessWindowHint |
-                                Qt.WindowType.Dialog)
-            self._create_dialog_titlebar()
-            layout.addWidget(self.dialog_titlebar)
-        except Exception as _e:
-            import traceback
-            print(f"Settings titlebar error: {_e}")
-            traceback.print_exc()
-
-        content_widget = QWidget()
-        content_layout = QVBoxLayout(content_widget)
-
-        self.tabs = QTabWidget()
-
-        self.color_picker_tab = self._create_color_picker_tab()
-        self.tabs.addTab(self.color_picker_tab, "Colors")
-
-        self.fonts_tab = self._create_fonts_tab()
-        self.tabs.addTab(self.fonts_tab, "Fonts")
-
-        self.buttons_tab = self._create_buttons_tab_v2()
-        self.tabs.addTab(self.buttons_tab, "Buttons")
-
-        self.panels_tab = self._create_panels_tab()
-        self.tabs.addTab(self.panels_tab, "Panels")
-
-        self.gadgets_tab = self._create_gadgets_tab()
-        self.tabs.addTab(self.gadgets_tab, "Gadgets")
-
-        self.shadows_tab = self._create_shadows_tab()
-        self.tabs.addTab(self.shadows_tab, "Shadows")
-
-        self.ui_management_tab = self._create_ui_management_tab_v2()
-        self.tabs.addTab(self.ui_management_tab, "UI Management")
-
-        self.interface_tab = self._create_interface_tab()
-        self.tabs.addTab(self.interface_tab, "Interface")
-
-        self.localisation_tab = self._create_localisation_tab()
-        self.tabs.addTab(self.localisation_tab, "Localisation")
-
-        self.debug_tab = self._create_debug_tab()
-        self.tabs.addTab(self.debug_tab, "Debug")
-
-        # Extra tabs contributed by any docked tool currently open as
-        # a main-window tab (Map Workshop, and any future tool doing the same)
-        self._extra_apply_callbacks = []
-        try:
-            for label, widget in self._collect_settings_contributions():
-                self.tabs.addTab(widget, label)
-        except Exception as e:
-            print(f"[Settings] Could not collect docked-tool settings tabs: {e}")
-
-        content_layout.addWidget(self.tabs)
-
-        button_layout = QHBoxLayout()
-        button_layout = QHBoxLayout()
-
-        reset_btn = QPushButton("Reset to Defaults")
-        reset_btn.clicked.connect(self._reset_to_defaults)
-        button_layout.addWidget(reset_btn)
-
-        button_layout.addStretch()
-
-        apply_btn = QPushButton("Apply")
-        apply_btn.clicked.connect(self._apply_settings)
-        button_layout.addWidget(apply_btn)
-
-        ok_btn = QPushButton("OK")
-        ok_btn.clicked.connect(self._ok_clicked)
-        button_layout.addWidget(ok_btn)
-
-        cancel_btn = QPushButton("Cancel")
-        cancel_btn.clicked.connect(self.reject)
-        button_layout.addWidget(cancel_btn)
-
-        content_layout.addLayout(button_layout)
-
-        layout.addWidget(content_widget)
-
-    def _create_dialog_titlebar(self): #vers 7
-        """Create custom title bar — COL workshop pattern:
-        [Menu▾] [Settings] | stretch | Title | stretch | [i] [—] [□] [✕]
-        Drag anywhere on the stretch/title area moves the window.
-        """
-        from PyQt6.QtCore import QSize
-
-        self.dialog_titlebar = QWidget()
-        self.dialog_titlebar.setObjectName("customTitleBar")
-        self.dialog_titlebar.setFixedHeight(40)
-
-        tl = QHBoxLayout(self.dialog_titlebar)
-        tl.setContentsMargins(4, 2, 4, 2)
-        tl.setSpacing(4)
-
-        _cs      = self.app_settings.current_settings
-        _btn_h   = _cs.get("titlebar_button_height", 25)
-        _btn_sz  = _cs.get("titlebar_button_size",   25)
-        _ico_sz  = _cs.get("titlebar_icon_size",      20)
-        self.dialog_titlebar.setFixedHeight(max(_btn_h, _btn_sz + 4))
-        _qsz = QSize(_ico_sz, _ico_sz)
-
-        # Get icon colour from theme
-        _tc = self.app_settings.get_theme_colors() or {}
-        _ic = _tc.get('text_primary', '#cccccc')
-
-        # Try importing SVGIconFactory — may not be available in standalone use
-        _menu_icon = None
-        _settings_icon = None
-        try:
-            from apps.methods.imgfactory_svg_icons import SVGIconFactory as _SVGI
-            _menu_icon     = lambda sz, c: _SVGI.menu_m_icon(sz, c)
-            _settings_icon = lambda sz, c: _SVGI.settings_icon(sz, c)
-        except ImportError:
-            try:
-                _menu_icon     = lambda sz, c: self.icons.settings_icon()
-                _settings_icon = lambda sz, c: self.icons.settings_icon()
-            except Exception:
-                pass
-
-        def _btn(text, icon_fn, tip, slot):
-            b = QPushButton(text)
-            b.setFixedHeight(_btn_sz)
-            b.setFont(self.button_font)
-            b.setToolTip(tip)
-            if icon_fn:
-                try:
-                    b.setIcon(icon_fn(_ico_sz, _ic))
-                    b.setIconSize(_qsz)
-                except Exception:
-                    pass
-            b.clicked.connect(slot)
-            return b
-
-        menu_btn     = _btn("Menu",     _menu_icon,     "Settings menu",
-                            self._show_dialog_menu)
-        settings_btn = _btn("Settings", _settings_icon, "Dialog appearance",
-                            self._show_dialog_self_settings)
-
-        tl.addWidget(menu_btn)
-        self._dialog_menu_btn = menu_btn
-        self._dialog_settings_btn = settings_btn
-        tl.addWidget(settings_btn)
-
-        #   Centre: draggable title
-        tl.addStretch(1)
-
-        app_name = (getattr(self.parent(), 'app_name', None) or
-                    getattr(self.parent(), 'App_name', None) or
-                    App_name ) if self.parent() else App_name
-
-        try:
-            from apps.app_info import get_full_build as _gfb
-            _build_str = _gfb()
-        except ImportError:
-            _build_str = f"v{App_build}"
-        self._dialog_title_lbl = QLabel(f"{app_name}  —  {_build_str}")
-        self._dialog_title_lbl.setStyleSheet("font-weight: bold; font-size: 10pt;")
-        self._dialog_title_lbl.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        tl.addWidget(self._dialog_title_lbl)
-
-        tl.addStretch(1)
-
-        #   Right: [i] + window controls — use IconProvider for these
-        _ico = self.icons
-
-        def _wbtn(icon_fn, tip, slot):
-            b = QPushButton()
-            b.setFixedSize(_btn_sz, _btn_sz)
-            b.setToolTip(tip)
-            try:
-                b.setIcon(icon_fn())
-                b.setIconSize(_qsz)
-            except Exception:
-                pass
-            b.clicked.connect(slot)
-            return b
-
-        undo_btn  = _wbtn(_ico.undo_icon,     "Nothing to undo", self._undo_color_change)
-        undo_btn.setEnabled(False)
-        self._dialog_undo_btn = undo_btn
-        tl.addWidget(undo_btn)
-
-        info_btn  = _wbtn(_ico.info_icon,     "About / Help",  self._show_dialog_info)
-        self._dialog_info_btn = info_btn
-        tl.addWidget(info_btn)
-
-        min_btn   = _wbtn(_ico.minimize_icon, "Minimize",       self.showMinimized)
-        self._dialog_min_btn = min_btn
-        tl.addWidget(min_btn)
-
-        max_btn   = _wbtn(_ico.maximize_icon, "Maximise",       self._toggle_dialog_maximize)
-        self._dialog_max_btn = max_btn
-        self.dialog_maximize_btn = max_btn
-        tl.addWidget(max_btn)
-
-        close_btn = _wbtn(_ico.close_icon,    "Close",          self.reject)
-        self._dialog_close_btn = close_btn
-        tl.addWidget(close_btn)
-
-        #   Drag: install on titlebar using startSystemMove
-        self.dialog_titlebar.setMouseTracking(True)
-
-        def _tb_press(event):
-            if event.button() == Qt.MouseButton.LeftButton:
-                # Only drag on stretch/title area — not on buttons
-                from PyQt6.QtWidgets import QPushButton
-                local = event.pos()
-                for child in self.dialog_titlebar.findChildren(QPushButton):
-                    if child.geometry().contains(local):
-                        return
-                try:
-                    self.windowHandle().startSystemMove()
-                except Exception:
-                    self._tb_drag_pos = (event.globalPosition().toPoint()
-                                         - self.frameGeometry().topLeft())
-
-        def _tb_move(event):
-            if (event.buttons() == Qt.MouseButton.LeftButton and
-                    hasattr(self, '_tb_drag_pos')):
-                self.move(event.globalPosition().toPoint() - self._tb_drag_pos)
-
-        def _tb_dbl(event):
-            self._toggle_dialog_maximize()
-
-        self.dialog_titlebar.mousePressEvent  = _tb_press
-        self.dialog_titlebar.mouseMoveEvent   = _tb_move
-        self.dialog_titlebar.mouseDoubleClickEvent = _tb_dbl
-
-    def _show_dialog_self_settings(self): #vers 1
-        """Mini dialog for the settings dialog's own appearance — font, titlebar height."""
-        from PyQt6.QtWidgets import (QDialog, QVBoxLayout, QHBoxLayout,
-                                      QLabel, QSpinBox, QFontComboBox,
-                                      QDialogButtonBox, QGroupBox)
-        d = QDialog(self)
-        d.setWindowTitle("Dialog Appearance")
-        d.setMinimumWidth(340)
-        lay = QVBoxLayout(d)
-
-        font_group = QGroupBox("Dialog Font")
-        font_group.setAutoFillBackground(True)
-        fgl = QHBoxLayout(font_group)
-        fgl.addWidget(QLabel("Family:"))
-        fc = QFontComboBox()
-        fc.setCurrentFont(__import__('PyQt6.QtGui', fromlist=['QFont']).QFont(
-            self.app_settings.current_settings.get('font_family', 'Arial')))
-        fgl.addWidget(fc)
-        fgl.addWidget(QLabel("Size:"))
-        fs = QSpinBox(); fs.setRange(7, 16)
-        fs.setValue(self.app_settings.current_settings.get('font_size', 9))
-        fgl.addWidget(fs)
-        lay.addWidget(font_group)
-
-        tb_group = QGroupBox("Titlebar")
-        tb_group.setAutoFillBackground(True)
-        tgl = QHBoxLayout(tb_group)
-        tgl.addWidget(QLabel("Height:"))
-        tbs = QSpinBox(); tbs.setRange(28, 60)
-        tbs.setValue(self.app_settings.current_settings.get(
-            'settings_dialog_titlebar_height', 40))
-        tbs.setSuffix(" px")
-        tgl.addWidget(tbs)
-        lay.addWidget(tb_group)
-
-        bb = QDialogButtonBox(QDialogButtonBox.StandardButton.Ok |
-                              QDialogButtonBox.StandardButton.Cancel)
-        bb.accepted.connect(d.accept)
-        bb.rejected.connect(d.reject)
-        lay.addWidget(bb)
-
-        if d.exec():
-            self.app_settings.current_settings['font_family'] = fc.currentFont().family()
-            self.app_settings.current_settings['font_size']   = fs.value()
-            self.app_settings.current_settings['settings_dialog_titlebar_height'] = tbs.value()
-            # Apply titlebar height immediately
-            if hasattr(self, 'dialog_titlebar'):
-                self.dialog_titlebar.setFixedHeight(tbs.value())
-            self.setStyleSheet(self.app_settings.get_stylesheet())
-
-    def _show_dialog_menu(self): #vers 1
-        """Pop up a menu from the titlebar Menu button."""
-        from PyQt6.QtWidgets import QMenu
-        m = QMenu(self)
-        m.addAction("Reset to defaults",  self._reset_all_settings)
-        m.addAction("Import theme…",      lambda: None)
-        m.addAction("Export theme…",      lambda: None)
-        m.addSeparator()
-        m.addAction("Close",              self.reject)
-        btn = self._dialog_menu_btn
-        m.exec(btn.mapToGlobal(btn.rect().bottomLeft()))
-
-    def _push_undo(self, color_key, old_value): #vers 1
-        """Push a single colour change onto the undo stack."""
-        if not hasattr(self, '_color_history'):
-            self._color_history = []
-        self._color_history.append((color_key, old_value))
-        limit = getattr(self, '_history_limit', 30)
-        if len(self._color_history) > limit:
-            self._color_history.pop(0)
-        # Update undo button tooltip
-        btn = getattr(self, '_dialog_undo_btn', None)
-        if btn:
-            btn.setEnabled(True)
-            btn.setToolTip(f"Undo — revert {color_key} ({len(self._color_history)} steps)")
-
-    def _undo_color_change(self): #vers 1
-        """Undo the last colour change — pops the history stack."""
-        if not hasattr(self, '_color_history') or not self._color_history:
-            return
-        color_key, old_value = self._color_history.pop()
-        # Restore in editor
-        editor = self.color_editors.get(color_key)
-        if editor:
-            editor.set_color(old_value)
-        # Restore in modified_colors
-        self._modified_colors[color_key] = old_value
-        # Update undo button
-        btn = getattr(self, '_dialog_undo_btn', None)
-        if btn:
-            remaining = len(self._color_history)
-            btn.setEnabled(remaining > 0)
-            if remaining > 0:
-                next_key, next_val = self._color_history[-1]
-                btn.setToolTip(f"Undo — revert {next_key} ({remaining} steps)")
-            else:
-                btn.setToolTip("Nothing to undo")
-
-    def _show_dialog_info(self): #vers 1
-        """Show brief info about the settings dialog."""
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Settings",
-            "App System Settings\n\n"
-            "Colors, Fonts, Buttons, Panels, Gadgets, Shadows,\n"
-            "UI Management, Interface, Localisation, Debug.\n\n"
-            "Changes take effect immediately unless noted.")
-
-    def _reset_all_settings(self): #vers 1
-        """Reset all settings to defaults."""
-        from PyQt6.QtWidgets import QMessageBox
-        r = QMessageBox.question(self, "Reset Settings",
-            "Reset ALL settings to defaults?\nThis cannot be undone.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No)
-        if r == QMessageBox.StandardButton.Yes:
-            self.app_settings.current_settings.update(
-                self.app_settings.default_settings.copy())
-
-
-    def _random_theme(self):
-        """Apply random theme"""
-        import random
-        themes = list(self.app_settings.themes.keys())
-        current = self.demo_theme_combo.currentText()
-        themes.remove(current)  # Don't pick the same theme
-
-        random_theme = random.choice(themes)
-        self.demo_theme_combo.setCurrentText(random_theme)
-        self._apply_demo_theme(random_theme)
-
-        self.demo_log.append(f"Random theme: {random_theme}")
-
-
-    def get_stylesheet(self): #vers 4
-        """Generate complete stylesheet for current theme"""
-        colors = self.get_theme_colors()
-        return self.app_settings._generate_stylesheet(colors)
-
-    def paintEvent(self, event): #vers 2
-        """Paint corner resize triangles"""
-        super().paintEvent(event)
-
-        from PyQt6.QtGui import QPainter, QColor, QPen, QBrush, QPainterPath
-
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-
-        # Colors
-        normal_color = QColor(100, 100, 100, 150)
-        hover_color = QColor(150, 150, 255, 200)
-
-        w = self.width()
-        h = self.height()
-        size = self.corner_size
-
-        # Define corner triangles
-        corners = {
-            'top-left': [(0, 0), (size, 0), (0, size)],
-            'top-right': [(w, 0), (w-size, 0), (w, size)],
-            'bottom-left': [(0, h), (size, h), (0, h-size)],
-            'bottom-right': [(w, h), (w-size, h), (w, h-size)]
-        }
-
-        for corner_name, points in corners.items():
-            # Choose color based on hover state
-            if self.hover_corner == corner_name:
-                painter.setBrush(QBrush(hover_color))
-                painter.setPen(QPen(hover_color.darker(120), 1))
-            else:
-                painter.setBrush(QBrush(normal_color))
-                painter.setPen(QPen(normal_color.darker(120), 1))
-
-            # Draw triangle
-            path = QPainterPath()
-            path.moveTo(points[0][0], points[0][1])
-            path.lineTo(points[1][0], points[1][1])
-            path.lineTo(points[2][0], points[2][1])
-            path.closeSubpath()
-
-            painter.drawPath(path)
-
-        painter.end()
-
-    def _titlebar_double_click(self, event): #vers 1
-        """Handle double click on title bar - maximize/restore"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self._toggle_dialog_maximize()
-            event.accept()
-
-    def _toggle_dialog_maximize(self): #vers 1
-        """Toggle dialog maximize state"""
-        if self.isMaximized():
-            self.showNormal()
-            if hasattr(self, 'dialog_maximize_btn'):
-                self.dialog_maximize_btn.setIcon(self.icons.maximize_icon())
-                self.dialog_maximize_btn.setToolTip("Maximize")
-        else:
-            self.showMaximized()
-            if hasattr(self, 'dialog_maximize_btn'):
-                self.dialog_maximize_btn.setIcon(self.icons.restore_icon())
-                self.dialog_maximize_btn.setToolTip("Restore")
-
-
-    def _titlebar_mouse_press(self, event): #vers 1
-        """Handle mouse press on title bar"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.titlebar_drag_position = event.globalPosition().toPoint() - self.frameGeometry().topLeft()
-            event.accept()
-
-    def _titlebar_mouse_move(self, event): #vers 1
-        """Handle mouse move on title bar - window dragging"""
-        if event.buttons() == Qt.MouseButton.LeftButton and self.titlebar_drag_position:
-            self.move(event.globalPosition().toPoint() - self.titlebar_drag_position)
-            event.accept()
-
     # = CORNER RESIZE METHODS
-
-    def mousePressEvent(self, event): #vers 1
-        """Handle mouse press for resizing"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            if self.app_settings.current_settings.get("enable_corner_resize", True):
-                self.resize_direction = self._get_resize_direction(event.pos())
-                if self.resize_direction:
-                    self.drag_position = event.globalPosition().toPoint()
-                    self.initial_geometry = self.geometry()
-                    event.accept()
-                    return
-        super().mousePressEvent(event)
-
-    def mouseMoveEvent(self, event): #vers 1
-        """Handle mouse move for resizing and cursor updates"""
-        if self.app_settings.current_settings.get("enable_corner_resize", True):
-            if event.buttons() == Qt.MouseButton.LeftButton and self.resize_direction:
-                self._handle_corner_resize(event.globalPosition().toPoint())
-                event.accept()
-                return
-            else:
-                direction = self._get_resize_direction(event.pos())
-                self._update_cursor(direction)
-
-        super().mouseMoveEvent(event)
-
-    def mouseReleaseEvent(self, event): #vers 1
-        """Handle mouse release"""
-        if event.button() == Qt.MouseButton.LeftButton:
-            self.resize_direction = None
-            self.drag_position = None
-            self.initial_geometry = None
-        super().mouseReleaseEvent(event)
-
-    def _get_resize_direction(self, pos): #vers 1
-        """Determine resize direction based on mouse position"""
-        rect = self.rect()
-        margin = self.resize_margin
-
-        left = pos.x() < margin
-        right = pos.x() > rect.width() - margin
-        top = pos.y() < margin
-        bottom = pos.y() > rect.height() - margin
-
-        if left and top:
-            return "top-left"
-        elif right and top:
-            return "top-right"
-        elif left and bottom:
-            return "bottom-left"
-        elif right and bottom:
-            return "bottom-right"
-        elif left:
-            return "left"
-        elif right:
-            return "right"
-        elif top:
-            return "top"
-        elif bottom:
-            return "bottom"
-
-        return None
-
-    def _update_cursor(self, direction): #vers 1
-        """Update cursor based on resize direction"""
-        if direction == "top" or direction == "bottom":
-            self.setCursor(Qt.CursorShape.SizeVerCursor)
-        elif direction == "left" or direction == "right":
-            self.setCursor(Qt.CursorShape.SizeHorCursor)
-        elif direction == "top-left" or direction == "bottom-right":
-            self.setCursor(Qt.CursorShape.SizeFDiagCursor)
-        elif direction == "top-right" or direction == "bottom-left":
-            self.setCursor(Qt.CursorShape.SizeBDiagCursor)
-        else:
-            self.setCursor(Qt.CursorShape.ArrowCursor)
-
-    def _handle_corner_resize(self, global_pos): #vers 2
-        """Handle window resizing from any edge or corner"""
-        if not self.resize_direction or not self.drag_position:
-            return
-
-        delta = global_pos - self.drag_position
-        geometry = self.initial_geometry
-
-        min_width = 800
-        min_height = 600
-
-        # Create a copy of the geometry
-        new_geometry = QRect(geometry.x(), geometry.y(), geometry.width(), geometry.height())
-
-        if "left" in self.resize_direction:
-            new_x = geometry.x() + delta.x()
-            new_width = geometry.width() - delta.x()
-            if new_width >= min_width:
-                new_geometry.setLeft(new_x)
-
-        if "right" in self.resize_direction:
-            new_width = geometry.width() + delta.x()
-            if new_width >= min_width:
-                new_geometry.setWidth(new_width)
-
-        if "top" in self.resize_direction:
-            new_y = geometry.y() + delta.y()
-            new_height = geometry.height() - delta.y()
-            if new_height >= min_height:
-                new_geometry.setTop(new_y)
-
-        if "bottom" in self.resize_direction:
-            new_height = geometry.height() + delta.y()
-            if new_height >= min_height:
-                new_geometry.setHeight(new_height)
-
-        self.setGeometry(new_geometry)
-
-
-    def _create_color_picker_tab(self): #vers 7
-        """Create color picker and theme editor tab - Final layout with logical flow"""
-        tab = QWidget()
-        _outer = QVBoxLayout(tab)          # VBox so tab fills its container
-        _outer.setContentsMargins(0, 0, 0, 0)
-        _outer.setSpacing(0)
-        main_splitter = QSplitter(Qt.Orientation.Horizontal)
-        main_splitter.setChildrenCollapsible(False)
-        from PyQt6.QtWidgets import QSizePolicy as _SP
-        main_splitter.setSizePolicy(_SP.Policy.Expanding, _SP.Policy.Expanding)
-        _outer.addWidget(main_splitter, 1)  # stretch=1: splitter fills all space
-        main_layout = main_splitter
-
-        # ========== LEFT PANEL ==========
-        left_panel = QWidget()
-        left_layout = QVBoxLayout(left_panel)
-        left_layout.setContentsMargins(4, 4, 4, 4)
-        left_panel.setMinimumWidth(220)
-        left_panel.setMaximumWidth(420)   # slightly wider cap
-
-        # Screen Color Picker Group
-        picker_group = QGroupBox("Color Picker")
-        picker_group.setAutoFillBackground(True)
-        picker_layout = QVBoxLayout(picker_group)
-
-        self.color_picker = ColorPickerWidget()
-        picker_layout.addWidget(self.color_picker)
-
-        instructions = QLabel("""
-    <b>How to use:</b><br>
-    1. Click 'Pick Color from Screen'<br>
-    2. Move mouse over any color<br>
-    3. Left-click to select or "ESC" to cancel<br>
-    <br>
-    <i>Picked colors can be applied to theme elements</i>
-        """)
-        instructions.setWordWrap(True)
-        instructions.setStyleSheet("padding: 1px; border-radius: 1px;")
-        picker_layout.addWidget(instructions)
-
-        left_layout.addWidget(picker_group)
-
-
-    # - PALETTE COLORS GROUP
-        palette_group = QGroupBox("Quick Colors")
-        palette_group.setAutoFillBackground(True)
-        palette_layout = QVBoxLayout(palette_group)
-
-        # Top bar: Grid toggle + Retro menu
-        top_bar = QHBoxLayout()
-        palette_layout.addLayout(top_bar)
-
-    # - GRID TOGGLE BUTTON
-        self.palette_toggle_btn = QPushButton("Grid: 6x8")
-        self.palette_toggle_btn.setCheckable(False)
-        top_bar.addWidget(self.palette_toggle_btn)
-
-    # - RETRO MENU BUTTON
-        self.retro_btn = QPushButton("Retro ▼")
-        top_bar.addWidget(self.retro_btn)
-
-    # - PALETTE GRID AREA
-        self.palette_grid = QGridLayout()
-        palette_layout.addLayout(self.palette_grid)
-        left_layout.addWidget(palette_group)
-
-    # - RETRO PALETTE DEFINITIONS
-        zx_spectrum = [
-            "#000000", "#0000D7", "#D70000", "#D700D7",
-            "#00D700", "#00D7D7", "#D7D700", "#D7D7D7",
-            "#000000", "#0000FF", "#FF0000", "#FF00FF",
-            "#00FF00", "#00FFFF", "#FFFF00", "#FFFFFF"
-        ]
-
-        commodore_64 = [
-            "#000000", "#FFFFFF", "#813338", "#75CEC8",
-            "#8E3C97", "#56AC4D", "#2E2C9B", "#EDF171",
-            "#8E5029", "#553800", "#C46C71", "#4A4A4A",
-            "#7B7B7B", "#A9FF9F", "#706DEB", "#B2B2B2"
-        ]
-
-        amstrad_cpc = [
-            "#000000", "#000080", "#0000FF", "#800000", "#800080", "#8000FF",
-            "#FF0000", "#FF0080", "#FF00FF", "#008000", "#008080", "#0080FF",
-            "#808000", "#808080", "#8080FF", "#00FF00", "#00FF80", "#00FFFF",
-            "#FF8000", "#FF8080", "#FF80FF", "#FFFF00", "#FFFF80", "#FFFFFF",
-            "#008000", "#00C000", "#C0C000"
-        ]
-
-        amiga_default = [
-            "#000000", "#111111", "#222222", "#333333", "#444444", "#555555", "#666666", "#777777",
-            "#888888", "#999999", "#AAAAAA", "#BBBBBB", "#CCCCCC", "#DDDDDD", "#EEEEEE", "#FFFFFF",
-            "#0000AA", "#AA0000", "#00AA00", "#AAAA00", "#00AAAA", "#AA00AA", "#AAAAAA", "#FF0000",
-            "#00FF00", "#0000FF", "#FFFF00", "#00FFFF", "#FF00FF", "#FF8800", "#FF0088", "#8888FF"
-        ]
-
-        atari_800 = [
-            "#000000", "#404040", "#6C6C6C", "#909090", "#B0B0B0", "#C8C8C8", "#DCDCDC", "#ECECEC",
-            "#444400", "#646410", "#848424", "#A0A034", "#B8B840", "#D0D050", "#E8E85C", "#FCFC68",
-            "#702800", "#844414", "#985C28", "#AC783C", "#BC8C4C", "#CCA05C", "#DCB468", "#ECC878",
-            "#841800", "#983418", "#AC502C", "#C06840", "#D07C50", "#E09060", "#F0A070", "#FFB480",
-            "#880000", "#9C2020", "#B03C3C", "#C05858", "#D07070", "#E08888", "#F0A0A0", "#FFB8B8"
-        ]
-
-        amiga_aga = [
-            "#A69F9E", "#CECECE", "#B9B9B9", "#949694", "#838583", "#777371", "#5C4B4A", "#685555",
-            "#A8A2A1", "#898988", "#919291", "#8D8E8D", "#868886", "#818280", "#7C7B79", "#7E7C7B",
-            "#8A8A89", "#B1B2B1", "#999594", "#EFEEEF", "#B5A9AA", "#FFFEFF", "#F1EDEE", "#CABFC0",
-            "#B2A3A3", "#D4CBCC", "#FAF8F9", "#ECEBEC", "#D6D6D6", "#D2D3D2", "#C8C3C4", "#B8ACAC",
-            "#877071", "#DED6D7", "#826A6B", "#482525", "#998585", "#F2EFF0", "#D1D2D1", "#9D9F9D",
-            "#959695", "#7C7271", "#563939", "#3F1A1A", "#D8CFD0", "#6E5152", "#290000", "#2E0707",
-            "#3E1F1E", "#492F2E", "#5D4242", "#725757", "#B1A2A2", "#F6F3F4", "#CACACA", "#767170",
-            "#665A59", "#635655", "#6A605F", "#7A7776", "#8B8D8B", "#A1A2A1", "#AFB0AF", "#9A9C9A",
-            "#848684", "#6F7E96", "#5876AC", "#5575AF", "#6079A4", "#76818F", "#828482", "#818281",
-            "#808180", "#828382", "#8A8B8A", "#919391", "#8E8F8E", "#878987", "#868682", "#8D8881",
-            "#918980", "#8A8782", "#988B86", "#AD9189", "#AF9289", "#A38E87", "#8D8884", "#898B89",
-            "#898A89", "#957D6C", "#A87455", "#A97455", "#9E7962", "#8B8179", "#859079", "#8AA565",
-            "#8CB05B", "#8BAD5D", "#879871", "#838582", "#968E6B", "#A99755", "#9D9263", "#8B897A",
-            "#7E808F", "#7678A4", "#7274AF", "#7375AC", "#7C7E96", "#838484", "#88729A", "#8C61AF",
-            "#896DA1", "#857F8B", "#769184", "#5FA785", "#55B086", "#59AC86", "#709784", "#3A1818",
-            "#351212", "#5B4A49", "#75706F", "#A49F9E", "#D8D1D1", "#EDE8E9", "#FCFBFC", "#371514",
-            "#472D2C", "#6D6463", "#969796", "#BBBBBB", "#5274B1", "#1C62E4", "#145FEC", "#2E68D3",
-            "#657BA0", "#7E7E7E", "#7C7B7C", "#808080", "#939493", "#A4A5A4", "#A6A7A6", "#9D9E9D",
-            "#8C8E8C", "#9C8C7E", "#A68F7C", "#A58F7C", "#948A80", "#B4938A", "#E8A291", "#ECA391",
-            "#D09B8D", "#9C8C86", "#8D8F8D", "#AF714D", "#DC5C16", "#DD5C14", "#C36834", "#977C6B",
-            "#889F6A", "#93D13B", "#98EB22", "#97E627", "#8DB457", "#848681", "#B19C4A", "#DDB114",
-            "#C2A336", "#958E6D", "#787AA0", "#6365D3", "#5A5CEC", "#5C5EE5", "#7173B1", "#848287",
-            "#8E58BA", "#9830EC", "#914BCA", "#877696", "#63A285", "#2CD588", "#14EB8A", "#1EE289",
-            "#A5A7A5", "#C1C3C1", "#ACADAC", "#371515", "#645756", "#BBBCBB", "#F8F7F8", "#5D4D4C",
-            "#310C0C", "#3C1D1C", "#695E5D", "#999B99", "#D7D7D7", "#C5C5C5", "#4A71B9", "#095BF6",
-            "#0058FF", "#1E62E2", "#5F79A5", "#818381", "#7D7D7D", "#7B797B", "#7F7F7F", "#AAABAA",
-            "#A2A3A2", "#8C8881", "#A08E7D", "#AC917B", "#978B7F", "#BE968B", "#FBA893", "#FFA994",
-            "#DE9F8F", "#A18E87", "#8F918F", "#949594", "#B86D43", "#EC5502", "#EE5400", "#CF6226",
-            "#9A7A66", "#89A466", "#96DF2D", "#9CFE10", "#9BF816", "#8EBC4E", "#858681", "#BAA040",
-            "#EEB900", "#CDA928", "#988F69", "#7678A5", "#5D5FE2", "#5254FF", "#5557F7", "#6E70B9",
-            "#848187", "#9050C4", "#9C20FF", "#9441D7", "#877399", "#5DA885", "#1CE489", "#00FE8B",
-            "#0BF48A", "#4CB886", "#ABADAB", "#CDCECD", "#B4B5B4", "#310909", "#624747", "#857B7A"
-
-        ]
-
-    # → 256 colors extracted from saveamiga_pal.png, formatted 8 per row.
-
-        ula_plus = [
-            "#000000", "#000154", "#0000AA", "#0000FE", "#270100", "#270055", "#2700A9", "#2800FF",
-            "#4A0000", "#4B0055", "#4C00AA", "#4B00FF", "#6E0000", "#700056", "#7000AA", "#6F00FF",
-            "#920000", "#940056", "#9300A9", "#9300FF", "#B70100", "#B70055", "#B700AA", "#B800FF",
-            "#DA0000", "#DB0056", "#DC00AA", "#DC00FF", "#FE0000", "#FF0054", "#FF00AA", "#FF00FE",
-            "#012700", "#012756", "#0027AA", "#0027FF", "#272800", "#262755", "#2727A9", "#2728FF",
-            "#4A2700", "#4B2755", "#4B28AA", "#4A27FF", "#6F2700", "#6F2755", "#6E27A9", "#6E27FF",
-            "#932700", "#932856", "#9227A9", "#9227FF", "#B72800", "#B62755", "#B727AA", "#B728FF",
-            "#DA2700", "#DB2756", "#DB28AA", "#DA27FF", "#FF2700", "#FF2756", "#FF28AA", "#FE27FF",
-            "#014B00", "#014B56", "#004AA9", "#004BFF", "#274B01", "#264B54", "#274BAB", "#274CFF",
-            "#4A4B00", "#4B4B55", "#4B4CA9", "#4B4CFF", "#6F4B00", "#6F4B55", "#6F4CAA", "#6E4BFF",
-            "#934B00", "#934B56", "#924BA9", "#924BFF", "#B74B00", "#B64B55", "#B64BA9", "#B74BFF",
-            "#DB4C00", "#DB4B55", "#DB4BAA", "#DB4CFF", "#FF4B00", "#FF4B56", "#FF4CAA", "#FE4BFF",
-            "#016F00", "#016F56", "#016FAA", "#006FFF", "#276F01", "#277055", "#276FAA", "#276FFF",
-            "#4B6F01", "#4B6F55", "#4B6FAB", "#4B70FF", "#6F6F00", "#6F6F55", "#6F70A9", "#6E6FFF",
-            "#936F00", "#936F55", "#926FA9", "#926FFF", "#B76F00", "#B76F56", "#B66FA9", "#B76FFF",
-            "#DB6F00", "#DB6F55", "#DB6FA9", "#DB6FFF", "#FF6F00", "#FF6F55", "#FF6FAA", "#FE6FFF",
-            "#009300", "#019355", "#0193AA", "#0092FF", "#279301", "#279355", "#2693AA", "#2793FF",
-            "#4B9301", "#4B9354", "#4B93AB", "#4B93FF", "#6F9200", "#6F9355", "#6F93AB", "#6F94FF",
-            "#939300", "#939355", "#9394A9", "#9293FF", "#B79300", "#B79355", "#B693A9", "#B793FF",
-            "#DB9300", "#DA9355", "#DB93A9", "#DB93FF", "#FF9400", "#FF9355", "#FF93AA", "#FF93FF",
-            "#00B700", "#00B755", "#01B7AA", "#00B6FF", "#27B700", "#27B755", "#26B7AA", "#27B7FE",
-            "#4BB701", "#4CB855", "#4BB7AA", "#4BB7FF", "#70B701", "#6FB754", "#6FB7AB", "#6FB7FF",
-            "#93B600", "#93B755", "#93B7AB", "#92B7FE", "#B7B700", "#B7B755", "#B7B8AA", "#B7B7FF",
-            "#DBB700", "#DBB756", "#DBB7A9", "#DBB7FF", "#FFB700", "#FFB755", "#FFB7A9", "#FFB7FF",
-            "#00DC00", "#00DB55", "#00DCA9", "#01DBFF", "#27DB00", "#27DB54", "#27DBAB", "#27DBFE",
-            "#4BDB00", "#4BDB55", "#4BDBAA", "#4BDBFE", "#70DB01", "#6FDB54", "#6FDBAA", "#6FDBFF",
-            "#94DB01", "#93DB55", "#93DBAB", "#93DCFF", "#B7DA00", "#B7DB55", "#B7DBAB", "#B7DBFF",
-            "#DBDB00", "#DBDB55", "#DBDBA9", "#DBDBFF", "#FFDB00", "#FFDA55", "#FFDBA9", "#FFDBFF",
-            "#00FF01", "#00FF55", "#00FFAB", "#00FFFF", "#27FE00", "#27FF54", "#27FFAA", "#27FFFE",
-            "#4BFF00", "#4BFF55", "#4BFEAA", "#4BFFFE", "#6FFF00", "#70FF55", "#6FFFAA", "#6FFFFF",
-            "#94FF01", "#93FF54", "#93FFAA", "#93FFFF", "#B7FE00", "#B7FF55", "#B7FFAB", "#B7FFFE",
-            "#DBFE01", "#DBFF55", "#DCFFAB", "#DBFFFF", "#FFFF00", "#FFFF55", "#FFFFA9", "#FFFFFF"
-
-        ]
-
-        amiga_aga_ex = [
-            "#828781", "#2D0001", "#FFFFFF", "#0157FF", "#7C797A", "#ACACAC", "#AB917A", "#FDAA92",
-            "#959597", "#EE5500", "#9EFE10", "#EABB00", "#4F53FD", "#9B20FF", "#04FD87", "#CECECE",
-            "#000000", "#320001", "#000000", "#CBD800", "#414440", "#4F5551", "#646560", "#747570",
-            "#898989", "#9E9B9E", "#A8ABAA", "#BAB9C0", "#D0CDCE", "#E0DFE2", "#F2EDEF", "#FFFFFF",
-            "#747174", "#1F4C44", "#7B6AFF", "#FEFEAC", "#7B6D42", "#B4945B", "#FFFFFF", "#DEFEFF",
-            "#C5FAFF", "#A5F5FF", "#8CF6FF", "#69F2FF", "#50EFFF", "#32EEFF", "#19E9FE", "#00E6FF",
-            "#393939", "#313131", "#292929", "#1F201D", "#1A1818", "#090C08", "#0000FD", "#00029C",
-            "#020055", "#010902", "#02DEFC", "#02B8FC", "#FE45FE", "#FB39D3", "#FF2DAB", "#FF2082",
-            "#FF1452", "#FF072E", "#FF0002", "#FF0C01", "#FC1800", "#FF2300", "#FF2F02", "#FF4004",
-            "#FF4C00", "#FF5802", "#FD6500", "#FF7300", "#FF7F01", "#FF8C04", "#FE9905", "#FDA604",
-            "#FFB400", "#FFBB03", "#FCCB00", "#FDD904", "#FFE801", "#FEF102", "#FFFD00", "#F6FD03",
-            "#E8FC04", "#D5FF00", "#C4FD04", "#BBFF00", "#ACFE01", "#98FC00", "#8AFF00", "#82FE00",
-            "#73FF00", "#62FD01", "#53FE00", "#41FF00", "#39FD00", "#2AFE00", "#18FE00", "#06FE02",
-            "#01FE00", "#01F600", "#00EC00", "#00E700", "#00DF00", "#00D600", "#03CF01", "#02C600",
-            "#05BC01", "#00B801", "#01AC00", "#01A500", "#029E00", "#019600", "#018D00", "#048500",
-            "#027F05", "#007600", "#036D01", "#006405", "#005C04", "#005201", "#004901", "#004600",
-            "#033B00", "#003400", "#012D01", "#052300", "#021C03", "#001402", "#280101", "#3F0102",
-            "#500100", "#6A0100", "#870002", "#940004", "#AC0104", "#C50004", "#D30200", "#EE0102",
-            "#FD0100", "#EB0015", "#E20232", "#CC0046", "#BE025F", "#AB0076", "#9F0092", "#8C00A7",
-            "#7602C9", "#6102E1", "#65CF64", "#264522", "#AFFFB0", "#D2C20D", "#BBAB13", "#AD9414",
-            "#948115", "#846A1A", "#71541A", "#634222", "#522D21", "#003CF4", "#024AF6", "#004EF3",
-            "#015DF4", "#0367F7", "#0771F6", "#0378F4", "#0781F7", "#068DF8", "#0695F7", "#059FF8",
-            "#292222", "#F9B0B2", "#EAFEAE", "#CCFE9E", "#9DF975", "#83FB58", "#71F83B", "#53F41A",
-            "#A9A6AA", "#F0F0F0", "#200021", "#2B052B", "#470734", "#540F3D", "#6F1042", "#800F4C",
-            "#8D1A4E", "#9C1C57", "#B1205F", "#BE2468", "#D82A73", "#E52F83", "#5BA5A9", "#7EEAE8",
-            "#F8D093", "#8B6748", "#FCFED9", "#C5996A", "#3B3004", "#FFFFBA", "#FFFFF4", "#8EC993",
-            "#50674D", "#CDF0CE", "#6A936A", "#2E362F", "#B2EEAF", "#E5F0E1", "#C7C898", "#67694F",
-            "#F5F2CC", "#969369", "#3B3732", "#F3F2B3", "#CCD0D3", "#52BF8C", "#334457", "#30498C",
-            "#726764", "#939094", "#A08E7F", "#A49891", "#D25B8A", "#7F3F4E", "#D475B7", "#AE4969",
-            "#4C3037", "#D467D2", "#D482CB", "#8A5A88", "#4C3C4C", "#B470B0", "#654967", "#37203A",
-            "#976996", "#BD81BC", "#AF383C", "#A63A3F", "#9E3836", "#913637", "#893534", "#7E3B32",
-            "#753333", "#6F3733", "#5C95A4", "#8E8F8A", "#827F80", "#9F9C9D", "#968E7C", "#C59A8B",
-        ]
-
-        atari_2600_ntsc = [
-            "#000000", "#404040", "#6c6c6c", "#909090", "#b0b0b0", "#c8c8c8", "#dcdcdc", "#ececec",
-            "#444400", "#646410", "#848424", "#a0a034", "#b8b840", "#d0d050", "#e8e85c", "#fcfc68",
-            "#702800", "#844414", "#985c28", "#ac783c", "#bc8c4c", "#cca05c", "#dcb468", "#e8cc7c",
-            "#841800", "#983418", "#ac5030", "#c06848", "#d0805c", "#e09470", "#eca880", "#fcbc94",
-            "#880000", "#9c2020", "#b03c3c", "#c05858", "#d07070", "#e08888", "#eca0a0", "#fcb4b4",
-            "#78005c", "#8c2074", "#a03c88", "#b0589c", "#c070b0", "#d084c0", "#dc9cd0", "#ecb0e0",
-            "#480078", "#602090", "#783ca4", "#8c58b8", "#a070cc", "#b484dc", "#c49cec", "#d4b0fc",
-            "#140084", "#302098", "#4c3cac", "#6858c0", "#7c70d0", "#9488e0", "#a8a0ec", "#bcb4fc",
-            "#000088", "#1c209c", "#3840b0", "#505cc0", "#6874d0", "#7c8ce0", "#90a4ec", "#a4b8fc",
-            "#00187c", "#1c3890", "#3854a8", "#5070bc", "#6888cc", "#7c9cdc", "#90b4ec", "#a4c8fc",
-            "#002c5c", "#1c4c78", "#386890", "#5084ac", "#689cc0", "#7cb0d0", "#90c4e0", "#a4d4ec",
-            "#00402c", "#1c5c48", "#387c64", "#509c80", "#68b494", "#7cc8a8", "#90d8bc", "#a4e8d0",
-            "#003c00", "#205c20", "#407c40", "#5c9c5c", "#74b474", "#88cc88", "#9ce09c", "#b0f4b0",
-            "#143800", "#345c1c", "#507c38", "#6c9850", "#84b468", "#9ccc7c", "#b0e090", "#c4f4a4",
-            "#2c3000", "#4c501c", "#687034", "#848c4c", "#9ca864", "#b0bc78", "#c4d08c", "#d8e4a0",
-            "#442800", "#644818", "#846830", "#a08444", "#b8a058", "#ccb46c", "#e0c880", "#f4dc94",
-        ]
-
-    # - RETRO PALETTE REGISTRY
-        self.retro_palettes = {
-            "Amiga OCS": amiga_default,    # 32 colors
-            "Amiga AGA": amiga_aga,        # 256 colors
-            "Amiga AGA WB": amiga_aga_ex,  # 256 colors
-            "C64": commodore_64,           # 16 colors
-            "ZX Spectrum": zx_spectrum,    # 16 colors
-            "Amstrad CPC": amstrad_cpc,    # 27 colors
-            "Atari 800": atari_800,        # 40 colors
-            "Atari 2600 NTSC": atari_2600_ntsc,  # 128 colors
-            "ULA Plus": ula_plus           # 256 colors
-        }
-
-    # - PALETTE-SPECIFIC GRID SIZES
-
-        # Each retro palette has optimal grid dimensions based on its color count
-        self.retro_palette_grids = {
-            "Amiga OCS": (4, 8),      # 32 colors = 4×8
-            "Amiga AGA": (16, 16),    # 256 colors = 16×16
-            "Amiga AGA WB": (16, 16),  # 160 colors = 10×16
-            "C64": (4, 4),            # 16 colors = 4×4
-            "ZX Spectrum": (4, 4),    # 16 colors = 4×4
-            "Amstrad CPC": (3, 9),    # 27 colors = 3×9
-            "Atari 800": (5, 8),      # 40 colors = 5×8
-            "Atari 2600 NTSC": (16, 8),  # 128 colors = 16×8
-            "ULA Plus": (16, 16)      # 256 colors = 16×16
-        }
-
-    # - GRID SETTINGS
-        self.palette_sizes = [(4, 6), (6, 8), (8, 10), (10,12), (8, 16), (12, 12), (16, 16)]
-        self.current_palette_index = 1  # start 6x8
-        self.current_retro_palette = None  # Track if a retro palette is active
-
-    # - POPULATE GRID FUNCTION
-        def populate_palette_grid(colors=None):
-            # Clear grid
-            while self.palette_grid.count():
-                item = self.palette_grid.takeAt(0)
-                widget = item.widget()
-                if widget:
-                    widget.deleteLater()
-
-            # Determine rows and cols based on whether we're using a retro palette
-            if self.current_retro_palette and self.current_retro_palette in self.retro_palette_grids:
-                rows, cols = self.retro_palette_grids[self.current_retro_palette]
-            else:
-                rows, cols = self.palette_sizes[self.current_palette_index]
-
-            if colors is None:
-                # Default gradient-based palette
-                base_colors = [
-                    "#000000", "#1A1A1A", "#333333", "#4D4D4D", "#666666", "#808080", "#B3B3B3", "#FFFFFF",
-                    "#330000", "#660000", "#990000", "#CC0000", "#FF0000", "#FF4000", "#FF8000", "#FFB366",
-                    "#332600", "#664D00", "#997300", "#CC9900", "#FFBF00", "#FFD633", "#FFE680", "#FFF2B3",
-                    "#003300", "#006600", "#009900", "#00CC00", "#00FF00", "#40FF40", "#80FF80", "#B3FFB3",
-                    "#000033", "#000066", "#000099", "#0000CC", "#0000FF", "#0080FF", "#00BFFF", "#66D9FF",
-                    "#330033", "#660066", "#990099", "#CC00CC", "#FF00FF", "#FF33FF", "#FF66FF", "#FF99FF"
-                ]
-                colors = (base_colors * ((rows * cols // len(base_colors)) + 1))[:rows * cols]
-            else:
-                colors = (colors * ((rows * cols // len(colors)) + 1))[:rows * cols]
-
-            # Populate buttons
-            for i, color in enumerate(colors):
-                btn = QPushButton()
-                btn.setFixedSize(25, 25)
-                btn.setStyleSheet(f"background-color: {color}; border: 1px solid #999;")
-                btn.setToolTip(color)
-                btn.clicked.connect(lambda checked, c=color: self._apply_palette_color(c))
-                r, c_ = divmod(i, cols)
-                self.palette_grid.addWidget(btn, r, c_)
-
-    # - TOGGLE GRID SIZE
-        def toggle_palette_size():
-            self.current_palette_index = (self.current_palette_index + 1) % len(self.palette_sizes)
-            rows, cols = self.palette_sizes[self.current_palette_index]
-            self.palette_toggle_btn.setText(f"Grid: {rows}x{cols}")
-            self.current_retro_palette = None  # Reset retro palette when manually changing grid
-            populate_palette_grid()
-
-    # - LOAD RETRO PALETTE
-        def load_retro_palette(palette_name):
-            self.current_retro_palette = palette_name
-            colors = self.retro_palettes[palette_name]
-            rows, cols = self.retro_palette_grids[palette_name]
-            self.palette_toggle_btn.setText(f"Grid: {rows}x{cols}")
-            populate_palette_grid(colors)
-
-        self.palette_toggle_btn.clicked.connect(toggle_palette_size)
-
-        # --- RETRO MENU SETUP ---
-        retro_menu = QMenu(self)
-        for palette_name in self.retro_palettes.keys():
-            action = retro_menu.addAction(palette_name)
-            action.triggered.connect(lambda checked, name=palette_name: load_retro_palette(name))
-        self.retro_btn.setMenu(retro_menu)
-
-    # - INITIAL POPULATE
-        populate_palette_grid()
-
-        # Apply Picked Color Group - MOVED TO LEFT PANEL
-        # Color mapping (needed before creating combo)
-        self.theme_colors = {
-            "bg_primary": "Background - Primary",
-            "bg_secondary": "Background - Secondary",
-            "bg_tertiary": "Background - Tertiary",
-            "panel_bg": "Panel Background",
-            "text_primary": "Text - Primary",
-            "text_secondary": "Text - Secondary",
-            "text_accent": "Text - Accent",
-            "accent_primary": "Accent - Primary",
-            "accent_secondary": "Accent - Secondary",
-            "border": "Border - Cell Color",
-            "button_normal": "Button - Normal",
-            "button_hover": "Button - Hover",
-            "button_pressed": "Button - Pressed",
-            "selection_background": "Selection - Background",
-            "selection_text": "Selection - Text",
-            "menu_highlight_bg": "Menu - Highlight Background",
-            "menu_highlight_text": "Menu - Highlight Text",
-            "table_row_even": "Table Row - Even",
-            "table_row_odd": "Table Row - Odd",
-            "alternate_row": "Alternate Row",
-            "success": "Status - Success",
-            "warning": "Status - Warning",
-            "error": "Status - Error",
-            "grid": "Grid Lines",
-            "pin_default": "Pin - Default",
-            "pin_highlight": "Pin - Highlight",
-            "action_import": "Action - Import",
-            "action_export": "Action - Export",
-            "action_remove": "Action - Remove",
-            "action_update": "Action - Update",
-            "action_convert": "Action - Convert",
-            "panel_entries": "Panel - Entries",
-            "panel_filter": "Panel - Filter",
-            "toolbar_bg": "Toolbar Background",
-            "gadgetbar_bg": "Gadget Bar Background",
-            "gadgetbar_text": "Gadget Bar Text",
-            "titlebar_bg": "Title Bar Background",
-            "titlebar_text": "Title Bar Text",
-            "button_text_color": "Button Text - Normal",
-            "button_text_hover": "Button Text - Hover",
-            "button_text_pressed": "Button Text - Pressed",
-            "splitter_color_background": "Splitter - Background",
-            "splitter_color_shine": "Splitter - Shine",
-            "splitter_color_shadow": "Splitter - Shadow",
-            "scrollbar_background": "Scrollbar - Background",
-            "scrollbar_handle": "Scrollbar - Handle",
-            "scrollbar_handle_hover": "Scrollbar - Handle Hover",
-            "scrollbar_handle_pressed": "Scrollbar - Handle Pressed",
-            "scrollbar_border": "Scrollbar - Border",
-            "dialog_bg":         "Dialog - Background",
-            "dialog_text":       "Dialog - Text",
-            # - Panel & Hero colours
-            "panel_fill_a":              "Two-Tone - Colour A",
-            "panel_fill_b":              "Two-Tone - Colour B",
-            "hero_bg":                   "Hero Banner - Background",
-            "hero_gradient_dark_start":  "Hero Dark - Start",
-            "hero_gradient_dark_end":    "Hero Dark - End",
-            "hero_gradient_light_start": "Hero Light - Start",
-            "hero_gradient_light_end":   "Hero Light - End",
-            "panel_grad_stop1":          "Gradient - Stop 1",
-            "panel_grad_stop2":          "Gradient - Stop 2",
-            "panel_grad_stop3":          "Gradient - Stop 3",
-            "panel_pattern_light":       "Pattern - Foreground",
-            "panel_pattern_dark":        "Pattern - Background",
-            "copper_light":              "Copper - Light",
-            "copper_dark":               "Copper - Dark",
-            # - System UI
-            "window_bg":                 "Window - Background",
-            "window_text":               "Window - Text",
-            "base":                      "Base",
-            "alternate_base":            "Alternate - Base",
-            "tooltip_bg":                "Tooltip - Background",
-            "tooltip_text":              "Tooltip - Text",
-            "placeholder_text":          "Placeholder - Text",
-            "disabled_text":             "Disabled - Text"
-        }
-
-        selection_group = QGroupBox("Apply Picked Color")
-        selection_group.setAutoFillBackground(True)
-        selection_layout = QVBoxLayout(selection_group)
-
-        self.selected_element_combo = QComboBox()
-        for color_key, color_name in self.theme_colors.items():
-            self.selected_element_combo.addItem(color_name, color_key)
-        selection_layout.addWidget(self.selected_element_combo)
-
-        apply_color_btn = QPushButton("Apply Picked Color to Element")
-        apply_color_btn.clicked.connect(self._apply_picked_color)
-        selection_layout.addWidget(apply_color_btn)
-
-        left_layout.addWidget(selection_group)
-        left_layout.addStretch()
-
-    # = RIGHT PANEL
-        right_panel = QWidget()
-        right_panel.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
-        )
-        right_layout = QVBoxLayout(right_panel)
-        right_layout.setContentsMargins(4, 4, 4, 4)
-
-        # Theme Selector
-        theme_selector_layout = QHBoxLayout()
-        theme_selector_layout.addWidget(QLabel(""))
-
-        self.instant_apply_check = QCheckBox("Apply Theme")
-        self.instant_apply_check.setChecked(True)
-        self.instant_apply_check.setStyleSheet("""
-            QCheckBox {
-                font-weight: bold;
-                font-size: 11px;
-                padding: 3px 8px;
-                border: 2px solid palette(highlight);
-                border-radius: 4px;
-                color: palette(highlighted-text);
-                background: palette(highlight);
-                spacing: 4px;
-            }
-            QCheckBox:unchecked {
-                background: palette(button);
-                color: palette(button-text);
-                border: 2px solid palette(mid);
-            }
-            QCheckBox::indicator { width: 0; height: 0; }
-        """)
-        theme_selector_layout.addWidget(self.instant_apply_check)
-
-        self.theme_selector_combo = QComboBox()
-        for theme_key, theme_data in self.app_settings.themes.items():
-            display_name = theme_data.get("name", theme_key)
-            self.theme_selector_combo.addItem(display_name, theme_key)
-
-        current_theme = self.app_settings.current_settings.get("theme")
-        if current_theme:
-            for i in range(self.theme_selector_combo.count()):
-                if self.theme_selector_combo.itemData(i) == current_theme:
-                    self.theme_selector_combo.setCurrentIndex(i)
-                    break
-
-        self.theme_selector_combo.currentTextChanged.connect(self._on_theme_changed)
-        theme_selector_layout.addWidget(self.theme_selector_combo)
-
-
-        right_layout.addLayout(theme_selector_layout)
-
-        # Scrollable Color Editors - MAIN CONTENT
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)   # MUST be True — widget grows with space
-        scroll_area.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        scroll_area.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Expanding,
-        )
-
-        scroll_widget = QWidget()
-        scroll_widget.setSizePolicy(
-            QSizePolicy.Policy.Expanding,
-            QSizePolicy.Policy.Preferred,
-        )
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setContentsMargins(2, 2, 2, 2)
-        scroll_layout.setSpacing(1)
-
-        # Create color editors — panel effect controls inserted inline as section headers + control rows
-        self.color_editors = {}
-        current_theme_key = self.theme_selector_combo.currentData()
-        current_colors = self.app_settings.themes.get(current_theme_key, {}).get("colors", {})
-
-        def _show_btn(mode):
-            b = QPushButton("Show")
-            b.setFixedWidth(46)
-            b.setFixedHeight(22)
-            b.clicked.connect(lambda _, m=mode: self._show_effect_preview_popup(m))
-            return b
-
-        def _combo(items, key, changed_fn=None):
-            c = QComboBox()
-            for item in items: c.addItem(item)
-            c.setCurrentIndex(self.app_settings.current_settings.get(key, 0))
-            def _on(i, k=key):
-                self.app_settings.current_settings[k] = i
-                self._refresh_panel_previews()
-                if changed_fn: changed_fn(i)
-            c.currentIndexChanged.connect(_on)
-            return c
-
-        # Keys that get a section header or control row inserted before/after them
-        PANEL_SECTIONS = {
-            "dialog_bg":    ("header", "Dialog Colours"),
-            "panel_fill_a": ("header", "Two-Tone Fill"),
-            "panel_fill_b": ("control_after", "fill_dir"),
-            "hero_bg":                  ("header", "Hero Banner"),
-            "hero_gradient_dark_start": ("header_skip", "Hero Banner Gradient"),
-            "hero_gradient_dark_end":   ("control_after", "hero_dark_show"),
-            "hero_gradient_light_end":  ("control_after", "hero_light_show"),
-            "panel_grad_stop1":         ("header", "Gradient"),
-            "panel_grad_stop3":         ("control_after", "grad_dir"),
-            "panel_pattern_light":      ("header", "Pattern"),
-            "panel_pattern_dark":       ("control_after", "pat_show"),
-            "copper_light":             ("header", "Copper Effect"),
-            "copper_dark":              ("control_after", "cop_show"),
-        }
-
-        for color_key, color_name in self.theme_colors.items():
-            # Insert section header BEFORE this key if needed
-            sec = PANEL_SECTIONS.get(color_key)
-            if sec and sec[0] == "header":
-                scroll_layout.addWidget(PanelSectionHeader(sec[1]))
-
-            # Normal colour editor row
-            current_value = current_colors.get(color_key, "#ffffff")
-            editor = ThemeColorEditor(color_key, color_name, current_value, self)
-            editor.colorChanged.connect(self._on_theme_color_changed)
-            editor.lockChanged.connect(lambda key, locked: None)
-            self.color_editors[color_key] = editor
-            scroll_layout.addWidget(editor)
-
-            # Insert control row AFTER this key if needed
-            if sec and sec[0] == "control_after":
-                ctrl_key = sec[1]
-                if ctrl_key == "fill_dir":
-                    self._panel_fill_dir = _combo([
-                        "Solid (A only)", "H Left→Right", "V Top→Bottom",
-                        "BL→TR", "BR→TL", "TL→BR", "TR→BL"], "panel_fill_dir")
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Apply to panels:", self._panel_fill_dir, _show_btn("fill")))
-                elif ctrl_key == "hero_dark_show":
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Dark theme effect:", _show_btn("hero")))
-                elif ctrl_key == "hero_light_show":
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Light theme effect:", _show_btn("hero")))
-                elif ctrl_key == "grad_dir":
-                    self._grad_dir_combo = _combo([
-                        "H Left→Right", "V Top→Bottom", "45° TL→BR",
-                        "45° TR→BL", "45° BL→TR", "45° BR→TL"], "panel_grad_dir")
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Direction:", self._grad_dir_combo, _show_btn("gradient")))
-                elif ctrl_key == "pat_show":
-                    self._pat_style_combo = _combo([
-                        "None","Dots","Lines H","Lines V","Lines Diagonal",
-                        "Check","Waves","Tartan","Picnic","Odd/Even rows"],
-                        "panel_pattern_style")
-                    self._pat_scale = QSlider(Qt.Orientation.Horizontal)
-                    self._pat_scale.setRange(2, 32)
-                    self._pat_scale.setFixedWidth(70)
-                    self._pat_scale.setValue(
-                        self.app_settings.current_settings.get("panel_pattern_scale", 8))
-                    self._pat_scale.valueChanged.connect(
-                        lambda v: [self.app_settings.current_settings.__setitem__(
-                            "panel_pattern_scale", v), self._refresh_panel_previews()])
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Style:", self._pat_style_combo))
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Scale:", self._pat_scale, _show_btn("pattern")))
-                elif ctrl_key == "cop_show":
-                    scroll_layout.addWidget(PanelControlRow(
-                        "Copper effect:", _show_btn("copper")))
-
-        # Active panel effect selector at bottom of list
-        scroll_layout.addWidget(PanelSectionHeader("Active Panel Effect"))
-        self._panel_effect_combo = QComboBox()
-        self._panel_effect_combo.addItems(["None", "Fill", "Gradient", "Pattern"])
-        eff_map = {"none": 0, "fill": 1, "gradient": 2, "pattern": 3}
-        self._panel_effect_combo.setCurrentIndex(
-            eff_map.get(self.app_settings.current_settings.get("panel_effect_type","none"), 0))
-        self._panel_effect_combo.currentIndexChanged.connect(
-            lambda i: self.app_settings.current_settings.__setitem__(
-                "panel_effect_type", ["none","fill","gradient","pattern"][i]))
-        scroll_layout.addWidget(PanelControlRow("Apply to panels:", self._panel_effect_combo))
-
-        # No addStretch() here — scroll_widget Expanding policy handles it
-        scroll_area.setWidget(scroll_widget)
-        right_layout.addWidget(scroll_area, 1)  # stretch=1 so it fills available space
-
-        # GLOBAL THEME SLIDERS - MOVED TO RIGHT PANEL BOTTOM (above Theme Actions)
-        global_sliders_group = QGroupBox("Global Theme Sliders")
-        global_sliders_group.setAutoFillBackground(True)
-        global_sliders_layout = QVBoxLayout(global_sliders_group)
-
-        info_label = QLabel("<b>Adjust ALL colors globally:</b>")
-        global_sliders_layout.addWidget(info_label)
-
-        # Global Hue Slider
-        hue_layout = QHBoxLayout()
-        hue_layout.addWidget(QLabel("Hue:"))
-        self.global_hue_slider = QSlider(Qt.Orientation.Horizontal)
-        self.global_hue_slider.setMinimum(-180)
-        self.global_hue_slider.setMaximum(180)
-        self.global_hue_slider.setValue(0)
-        hue_layout.addWidget(self.global_hue_slider)
-        self.global_hue_value = QLabel("0")
-        self.global_hue_value.setFixedWidth(40)
-        hue_layout.addWidget(self.global_hue_value)
-        global_sliders_layout.addLayout(hue_layout)
-
-        # Global Saturation Slider
-        sat_layout = QHBoxLayout()
-        sat_layout.addWidget(QLabel("Sat:"))
-        self.global_sat_slider = QSlider(Qt.Orientation.Horizontal)
-        self.global_sat_slider.setMinimum(-100)
-        self.global_sat_slider.setMaximum(100)
-        self.global_sat_slider.setValue(0)
-        sat_layout.addWidget(self.global_sat_slider)
-        self.global_sat_value = QLabel("0")
-        self.global_sat_value.setFixedWidth(40)
-        sat_layout.addWidget(self.global_sat_value)
-        global_sliders_layout.addLayout(sat_layout)
-
-        # Global Brightness Slider
-        bri_layout = QHBoxLayout()
-        bri_layout.addWidget(QLabel("Bri:"))
-        self.global_bri_slider = QSlider(Qt.Orientation.Horizontal)
-        self.global_bri_slider.setMinimum(-100)
-        self.global_bri_slider.setMaximum(100)
-        self.global_bri_slider.setValue(0)
-        bri_layout.addWidget(self.global_bri_slider)
-        self.global_bri_value = QLabel("0")
-        self.global_bri_value.setFixedWidth(40)
-        bri_layout.addWidget(self.global_bri_value)
-        global_sliders_layout.addLayout(bri_layout)
-
-        # Slider control buttons
-        slider_buttons_layout = QHBoxLayout()
-
-        reset_sliders_btn = QPushButton("Reset Sliders")
-        reset_sliders_btn.clicked.connect(self._reset_global_sliders)
-        slider_buttons_layout.addWidget(reset_sliders_btn)
-
-        lock_all_btn = QPushButton("Lock All")
-        lock_all_btn.clicked.connect(self._lock_all_colors)
-        slider_buttons_layout.addWidget(lock_all_btn)
-
-        unlock_all_btn = QPushButton("Unlock All")
-        unlock_all_btn.clicked.connect(self._unlock_all_colors)
-        slider_buttons_layout.addWidget(unlock_all_btn)
-
-        global_sliders_layout.addLayout(slider_buttons_layout)
-
-        right_layout.addWidget(global_sliders_group)
-
-        # THEME ACTIONS GROUP - AT BOTTOM OF RIGHT PANEL
-        theme_layout = QHBoxLayout()  # was QHBoxLayout(self) which corrupted dialog layout
-        theme_actions_group = QGroupBox("Theme Actions")
-        theme_actions_group.setAutoFillBackground(True)
-
-        # Use horizontal layout instead of vertical
-        theme_actions_layout = QHBoxLayout(theme_actions_group)
-
-        # Random Theme button
-        random_theme_btn = QPushButton("Random Theme")
-        random_theme_btn.setToolTip("Apply a random theme from available themes")
-        random_theme_btn.clicked.connect(self._random_theme_from_picker)
-        theme_actions_layout.addWidget(random_theme_btn)
-
-        # Save button (saves current theme modifications)
-        save_theme_btn = QPushButton("Save")
-        save_theme_btn.setToolTip("Save modifications to current theme")
-        save_theme_btn.clicked.connect(self._save_current_theme)
-        theme_actions_layout.addWidget(save_theme_btn)
-
-        # Save Theme As button
-        save_theme_as_btn = QPushButton("Save Theme As...")
-        save_theme_as_btn.setToolTip("Save as a new theme file")
-        save_theme_as_btn.clicked.connect(self._save_theme_as)
-        theme_actions_layout.addWidget(save_theme_as_btn)
-
-        right_layout.addWidget(theme_actions_group)
-
-        # Add panels to main layout
-        from PyQt6.QtWidgets import QSizePolicy as _SP2
-        left_panel.setSizePolicy(_SP2.Policy.Preferred, _SP2.Policy.Expanding)
-        right_panel.setSizePolicy(_SP2.Policy.Expanding, _SP2.Policy.Expanding)
-        main_splitter.addWidget(left_panel)
-        main_splitter.addWidget(right_panel)
-        main_splitter.setStretchFactor(0, 0)   # left: fixed width
-        main_splitter.setStretchFactor(1, 1)   # right: takes ALL remaining space
-        main_splitter.setSizes([280, 9999])    # set immediately, no timer needed
-
-        # IMPORTANT: Connect sliders AFTER all widgets are created
-        self.global_hue_slider.valueChanged.connect(self._on_global_hue_changed)
-        self.global_sat_slider.valueChanged.connect(self._on_global_sat_changed)
-        self.global_bri_slider.valueChanged.connect(self._on_global_bri_changed)
-
-        return tab
-
-
-    def _random_theme_from_picker(self): #vers 1
-        """Apply random theme from color picker tab"""
-        import random
-
-        # Get all available themes
-        themes = list(self.app_settings.themes.keys())
-
-        # Get current theme
-        current = self.theme_selector_combo.currentData()
-
-        # Remove current theme from options
-        if current in themes:
-            themes.remove(current)
-
-        if not themes:
-            QMessageBox.information(
-                self,
-                "No Other Themes",
-                "No other themes available to randomize."
-            )
-            return
-
-        # Pick random theme
-        random_theme = random.choice(themes)
-
-        # Find and set the theme in combo box
-        for i in range(self.theme_selector_combo.count()):
-            if self.theme_selector_combo.itemData(i) == random_theme:
-                self.theme_selector_combo.setCurrentIndex(i)
-                break
-
-        # Show notification
-        theme_display_name = self.app_settings.themes[random_theme].get("name", random_theme)
-        QMessageBox.information(
-            self,
-            "Random Theme Applied",
-            f"Applied theme: {theme_display_name}"
-        )
-
-    def _apply_palette_color(self, color): #vers 1
-        """Apply palette color to selected element"""
-        selected_data = self.selected_element_combo.currentData()
-        if selected_data and selected_data in self.color_editors:
-            self.color_editors[selected_data].set_color(color)
-
-
-    def _create_gadgets_tab(self): #vers 4
-        """Create gadgets styling tab with LIVE PREVIEW and proper splitter"""
-        tab = QWidget()
-        main_layout = QVBoxLayout(tab)
-
-        # Instructions at top
-        info_label = QLabel(
-            "<b>Widget Styling - Live Preview:</b><br>"
-            "Customize widget appearance and see changes instantly in the preview panel."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        main_layout.addWidget(info_label)
-
-        # Create splitter for left (controls) and right (preview)
-        self.gadgets_splitter = QSplitter(Qt.Orientation.Horizontal)
-
-        # ========== LEFT SIDE - CONTROLS ==========
-        left_widget = QWidget()
-        layout = QVBoxLayout(left_widget)
-        layout.setSpacing(10)
-        layout.setContentsMargins(5, 5, 5, 5)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # ========== BUTTON STYLING ==========
-        button_group = QGroupBox("Button Styling")
-        button_group.setAutoFillBackground(True)
-        button_layout = QVBoxLayout(button_group)
-
-        # Button Shape
-        shape_layout = QHBoxLayout()
-        shape_layout.addWidget(QLabel("Shape:"))
-        self.button_shape_combo = QComboBox()
-        self.button_shape_combo.addItems(["Rounded", "Square", "Pill", "Beveled"])
-        self.button_shape_combo.currentTextChanged.connect(self._update_gadget_preview)
-        shape_layout.addWidget(self.button_shape_combo)
-        shape_layout.addStretch()
-        button_layout.addLayout(shape_layout)
-
-        # Border Radius
-        radius_layout = QHBoxLayout()
-        radius_layout.addWidget(QLabel("Border Radius:"))
-        self.button_radius_slider = QSlider(Qt.Orientation.Horizontal)
-        self.button_radius_slider.setRange(0, 20)
-        self.button_radius_slider.setValue(4)
-        self.button_radius_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.button_radius_slider.setTickInterval(5)
-        self.button_radius_slider.valueChanged.connect(self._update_gadget_preview)
-        radius_layout.addWidget(self.button_radius_slider)
-        self.button_radius_label = QLabel("4px")
-        self.button_radius_label.setFixedWidth(40)
-        radius_layout.addWidget(self.button_radius_label)
-        button_layout.addLayout(radius_layout)
-
-        self.button_radius_slider.valueChanged.connect(
-            lambda v: self.button_radius_label.setText(f"{v}px")
-        )
-
-        # Button Height
-        height_layout = QHBoxLayout()
-        height_layout.addWidget(QLabel("Min Height:"))
-        self.button_height_spin = QSpinBox()
-        self.button_height_spin.setRange(20, 50)
-        self.button_height_spin.setValue(30)
-        self.button_height_spin.setSuffix("px")
-        self.button_height_spin.valueChanged.connect(self._update_gadget_preview)
-        height_layout.addWidget(self.button_height_spin)
-        height_layout.addStretch()
-        button_layout.addLayout(height_layout)
-
-        # Horizontal Padding
-        h_padding_layout = QHBoxLayout()
-        h_padding_layout.addWidget(QLabel("Horizontal Padding:"))
-        self.button_h_padding_spin = QSpinBox()
-        self.button_h_padding_spin.setRange(2, 30)
-        self.button_h_padding_spin.setValue(12)
-        self.button_h_padding_spin.setSuffix("px")
-        self.button_h_padding_spin.valueChanged.connect(self._update_gadget_preview)
-        h_padding_layout.addWidget(self.button_h_padding_spin)
-        h_padding_layout.addStretch()
-        button_layout.addLayout(h_padding_layout)
-
-        # Vertical Padding
-        v_padding_layout = QHBoxLayout()
-        v_padding_layout.addWidget(QLabel("Vertical Padding:"))
-        self.button_v_padding_spin = QSpinBox()
-        self.button_v_padding_spin.setRange(2, 20)
-        self.button_v_padding_spin.setValue(6)
-        self.button_v_padding_spin.setSuffix("px")
-        self.button_v_padding_spin.valueChanged.connect(self._update_gadget_preview)
-        v_padding_layout.addWidget(self.button_v_padding_spin)
-        v_padding_layout.addStretch()
-        button_layout.addLayout(v_padding_layout)
-
-        scroll_layout.addWidget(button_group)
-
-        # ========== SLIDER STYLING ==========
-        slider_group = QGroupBox("Slider Styling")
-        slider_group.setAutoFillBackground(True)
-        slider_layout = QVBoxLayout(slider_group)
-
-        # Slider Height
-        slider_height_layout = QHBoxLayout()
-        slider_height_layout.addWidget(QLabel("Slider Height:"))
-        self.slider_height_spin = QSpinBox()
-        self.slider_height_spin.setRange(4, 20)
-        self.slider_height_spin.setValue(8)
-        self.slider_height_spin.setSuffix("px")
-        self.slider_height_spin.valueChanged.connect(self._update_gadget_preview)
-        slider_height_layout.addWidget(self.slider_height_spin)
-        slider_height_layout.addStretch()
-        slider_layout.addLayout(slider_height_layout)
-
-        # Handle Size
-        handle_size_layout = QHBoxLayout()
-        handle_size_layout.addWidget(QLabel("Handle Size:"))
-        self.slider_handle_size = QSpinBox()
-        self.slider_handle_size.setRange(12, 30)
-        self.slider_handle_size.setValue(16)
-        self.slider_handle_size.setSuffix("px")
-        self.slider_handle_size.valueChanged.connect(self._update_gadget_preview)
-        handle_size_layout.addWidget(self.slider_handle_size)
-        handle_size_layout.addStretch()
-        slider_layout.addLayout(handle_size_layout)
-
-        # Handle Radius
-        slider_radius_layout = QHBoxLayout()
-        slider_radius_layout.addWidget(QLabel("Handle Radius:"))
-        self.slider_handle_radius = QSlider(Qt.Orientation.Horizontal)
-        self.slider_handle_radius.setRange(0, 15)
-        self.slider_handle_radius.setValue(8)
-        self.slider_handle_radius.valueChanged.connect(self._update_gadget_preview)
-        slider_radius_layout.addWidget(self.slider_handle_radius)
-        self.slider_handle_radius_label = QLabel("8px")
-        self.slider_handle_radius_label.setFixedWidth(40)
-        slider_radius_layout.addWidget(self.slider_handle_radius_label)
-        slider_layout.addLayout(slider_radius_layout)
-
-        self.slider_handle_radius.valueChanged.connect(
-            lambda v: self.slider_handle_radius_label.setText(f"{v}px")
-        )
-
-        scroll_layout.addWidget(slider_group)
-
-        # ========== CHECKBOX STYLING ==========
-        checkbox_group = QGroupBox("Checkbox Styling")
-        checkbox_group.setAutoFillBackground(True)
-        checkbox_layout = QVBoxLayout(checkbox_group)
-
-        # Checkbox Size
-        cb_size_layout = QHBoxLayout()
-        cb_size_layout.addWidget(QLabel("Checkbox Size:"))
-        self.checkbox_size_spin = QSpinBox()
-        self.checkbox_size_spin.setRange(12, 30)
-        self.checkbox_size_spin.setValue(18)
-        self.checkbox_size_spin.setSuffix("px")
-        self.checkbox_size_spin.valueChanged.connect(self._update_gadget_preview)
-        cb_size_layout.addWidget(self.checkbox_size_spin)
-        cb_size_layout.addStretch()
-        checkbox_layout.addLayout(cb_size_layout)
-
-        # Checkbox Radius
-        cb_radius_layout = QHBoxLayout()
-        cb_radius_layout.addWidget(QLabel("Border Radius:"))
-        self.checkbox_radius_slider = QSlider(Qt.Orientation.Horizontal)
-        self.checkbox_radius_slider.setRange(0, 9)
-        self.checkbox_radius_slider.setValue(3)
-        self.checkbox_radius_slider.valueChanged.connect(self._update_gadget_preview)
-        cb_radius_layout.addWidget(self.checkbox_radius_slider)
-        self.checkbox_radius_label = QLabel("3px")
-        self.checkbox_radius_label.setFixedWidth(40)
-        cb_radius_layout.addWidget(self.checkbox_radius_label)
-        checkbox_layout.addLayout(cb_radius_layout)
-
-        self.checkbox_radius_slider.valueChanged.connect(
-            lambda v: self.checkbox_radius_label.setText(f"{v}px")
-        )
-
-        scroll_layout.addWidget(checkbox_group)
-
-        # ========== SCROLLBAR STYLING ==========
-        scrollbar_group = QGroupBox("Scrollbar Styling")
-        scrollbar_group.setAutoFillBackground(True)
-        scrollbar_layout = QVBoxLayout(scrollbar_group)
-
-        # Scrollbar Width
-        sb_width_layout = QHBoxLayout()
-        sb_width_layout.addWidget(QLabel("Width:"))
-        self.scrollbar_width_slider = QSlider(Qt.Orientation.Horizontal)
-        self.scrollbar_width_slider.setRange(6, 20)
-        self.scrollbar_width_slider.setValue(12)
-        self.scrollbar_width_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.scrollbar_width_slider.setTickInterval(2)
-        self.scrollbar_width_slider.valueChanged.connect(self._update_gadget_preview)
-        sb_width_layout.addWidget(self.scrollbar_width_slider)
-        self.scrollbar_width_label = QLabel("12px")
-        self.scrollbar_width_label.setFixedWidth(40)
-        sb_width_layout.addWidget(self.scrollbar_width_label)
-        scrollbar_layout.addLayout(sb_width_layout)
-
-        self.scrollbar_width_slider.valueChanged.connect(
-            lambda v: self.scrollbar_width_label.setText(f"{v}px")
-        )
-
-        # Handle Radius
-        handle_radius_layout = QHBoxLayout()
-        handle_radius_layout.addWidget(QLabel("Handle Radius:"))
-        self.scrollbar_handle_radius = QSlider(Qt.Orientation.Horizontal)
-        self.scrollbar_handle_radius.setRange(0, 10)
-        self.scrollbar_handle_radius.setValue(3)
-        self.scrollbar_handle_radius.valueChanged.connect(self._update_gadget_preview)
-        handle_radius_layout.addWidget(self.scrollbar_handle_radius)
-        self.scrollbar_handle_radius_label = QLabel("3px")
-        self.scrollbar_handle_radius_label.setFixedWidth(40)
-        handle_radius_layout.addWidget(self.scrollbar_handle_radius_label)
-        scrollbar_layout.addLayout(handle_radius_layout)
-
-        self.scrollbar_handle_radius.valueChanged.connect(
-            lambda v: self.scrollbar_handle_radius_label.setText(f"{v}px")
-        )
-
-        scroll_layout.addWidget(scrollbar_group)
-
-        # ========== SPLITTER STYLING ==========
-        splitter_group = QGroupBox("Splitter Styling")
-        splitter_group.setAutoFillBackground(True)
-        splitter_layout = QVBoxLayout(splitter_group)
-
-        # Splitter Width
-        sp_width_layout = QHBoxLayout()
-        sp_width_layout.addWidget(QLabel("Handle Width:"))
-        self.splitter_width_slider = QSlider(Qt.Orientation.Horizontal)
-        self.splitter_width_slider.setRange(4, 16)
-        self.splitter_width_slider.setValue(8)
-        self.splitter_width_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.splitter_width_slider.setTickInterval(2)
-        self.splitter_width_slider.valueChanged.connect(self._update_gadget_preview)
-        sp_width_layout.addWidget(self.splitter_width_slider)
-        self.splitter_width_label = QLabel("8px")
-        self.splitter_width_label.setFixedWidth(40)
-        sp_width_layout.addWidget(self.splitter_width_label)
-        splitter_layout.addLayout(sp_width_layout)
-
-        self.splitter_width_slider.valueChanged.connect(
-            lambda v: self.splitter_width_label.setText(f"{v}px")
-        )
-
-        # Splitter Radius
-        sp_radius_layout = QHBoxLayout()
-        sp_radius_layout.addWidget(QLabel("Handle Radius:"))
-        self.splitter_radius_slider = QSlider(Qt.Orientation.Horizontal)
-        self.splitter_radius_slider.setRange(0, 8)
-        self.splitter_radius_slider.setValue(3)
-        self.splitter_radius_slider.valueChanged.connect(self._update_gadget_preview)
-        sp_radius_layout.addWidget(self.splitter_radius_slider)
-        self.splitter_radius_label = QLabel("3px")
-        self.splitter_radius_label.setFixedWidth(40)
-        sp_radius_layout.addWidget(self.splitter_radius_label)
-        splitter_layout.addLayout(sp_radius_layout)
-
-        self.splitter_radius_slider.valueChanged.connect(
-            lambda v: self.splitter_radius_label.setText(f"{v}px")
-        )
-
-        # Show Grip
-        grip_layout = QHBoxLayout()
-        self.splitter_show_grip = QCheckBox("Show Grip Handle")
-        self.splitter_show_grip.setChecked(True)
-        self.splitter_show_grip.stateChanged.connect(self._update_gadget_preview)
-        grip_layout.addWidget(self.splitter_show_grip)
-        grip_layout.addStretch()
-        splitter_layout.addLayout(grip_layout)
-
-        # Handle Style — 4 types
-        hs_layout = QHBoxLayout()
-        hs_layout.addWidget(QLabel("Handle Style:"))
-        self.handle_style_combo = QComboBox()
-        self.handle_style_combo.addItems(["line", "gradient", "dots", "invisible"])
-        cs_now = getattr(self, 'current_settings', {})
-        self.handle_style_combo.setCurrentText(cs_now.get('handle_style', 'line'))
-        self.handle_style_combo.currentTextChanged.connect(self._update_gadget_preview)
-        self.handle_style_combo.currentTextChanged.connect(
-            lambda v: self.current_settings.update({'handle_style': v}))
-        hs_layout.addWidget(self.handle_style_combo, 1)
-        splitter_layout.addLayout(hs_layout)
-
-        # Hide handles when docked
-        hd_layout = QHBoxLayout()
-        self.handle_hide_docked = QCheckBox("Hide handles when docked")
-        self.handle_hide_docked.setChecked(cs_now.get('handle_hide_docked', False))
-        self.handle_hide_docked.stateChanged.connect(
-            lambda v: self.current_settings.update({'handle_hide_docked': bool(v)}))
-        hd_layout.addWidget(self.handle_hide_docked)
-        hd_layout.addStretch()
-        splitter_layout.addLayout(hd_layout)
-
-        scroll_layout.addWidget(splitter_group)
-
-        # ========== ADVANCED STYLING ==========
-        advanced_group = QGroupBox("Advanced Styling")
-        advanced_group.setAutoFillBackground(True)
-        advanced_layout = QVBoxLayout(advanced_group)
-
-        # Panel Opacity
-        opacity_layout = QHBoxLayout()
-        opacity_layout.addWidget(QLabel("Panel Opacity:"))
-        self.panel_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.panel_opacity_slider.setRange(50, 100)
-        self.panel_opacity_slider.setValue(95)
-        self.panel_opacity_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.panel_opacity_slider.setTickInterval(10)
-        self.panel_opacity_slider.valueChanged.connect(self._update_gadget_preview)
-        opacity_layout.addWidget(self.panel_opacity_slider)
-        self.panel_opacity_label = QLabel("95%")
-        self.panel_opacity_label.setFixedWidth(40)
-        opacity_layout.addWidget(self.panel_opacity_label)
-        advanced_layout.addLayout(opacity_layout)
-
-        self.panel_opacity_slider.valueChanged.connect(
-            lambda v: self.panel_opacity_label.setText(f"{v}%")
-        )
-
-        # Enable Animations
-        anim_layout = QHBoxLayout()
-        self.enable_animations = QCheckBox("Enable Hover Animations")
-        self.enable_animations.setChecked(True)
-        self.enable_animations.stateChanged.connect(self._update_gadget_preview)
-        anim_layout.addWidget(self.enable_animations)
-        anim_layout.addStretch()
-        advanced_layout.addLayout(anim_layout)
-
-        scroll_layout.addWidget(advanced_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        # Reset button
-        reset_btn = QPushButton("Reset to Defaults")
-        reset_btn.clicked.connect(self._reset_gadget_styles)
-        layout.addWidget(reset_btn)
-
-        self.gadgets_splitter.addWidget(left_widget)
-
-        # ========== RIGHT SIDE - LIVE PREVIEW PANEL ==========
-        preview_panel = QWidget()
-        preview_layout = QVBoxLayout(preview_panel)
-        preview_layout.setContentsMargins(10, 10, 10, 10)
-
-        preview_title = QLabel("<b>Live Preview</b>")
-        preview_title.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        preview_title.setStyleSheet("font-size: 12pt; padding: 5px;")
-        preview_layout.addWidget(preview_title)
-
-        # Preview frame
-        self.preview_frame = QFrame()
-        self.preview_frame.setFrameStyle(QFrame.Shape.Box | QFrame.Shadow.Sunken)
-        self.preview_frame.setMinimumSize(300, 400)
-        preview_frame_layout = QVBoxLayout(self.preview_frame)
-
-        # Sample buttons
-        preview_frame_layout.addWidget(QLabel("Button Samples:"))
-        self.preview_btn_normal = QPushButton("Normal Button")
-        preview_frame_layout.addWidget(self.preview_btn_normal)
-
-        self.preview_btn_primary = QPushButton("Primary Action")
-        preview_frame_layout.addWidget(self.preview_btn_primary)
-
-        self.preview_btn_danger = QPushButton("Remove")
-        preview_frame_layout.addWidget(self.preview_btn_danger)
-
-        preview_frame_layout.addSpacing(20)
-
-        # Sample sliders
-        preview_frame_layout.addWidget(QLabel("Slider Samples:"))
-        self.preview_slider_h = QSlider(Qt.Orientation.Horizontal)
-        self.preview_slider_h.setRange(0, 100)
-        self.preview_slider_h.setValue(50)
-        preview_frame_layout.addWidget(self.preview_slider_h)
-
-        preview_frame_layout.addSpacing(20)
-
-        # Sample checkboxes
-        preview_frame_layout.addWidget(QLabel("Checkbox Samples:"))
-        self.preview_checkbox1 = QCheckBox("Enable feature A")
-        self.preview_checkbox1.setChecked(True)
-        preview_frame_layout.addWidget(self.preview_checkbox1)
-
-        self.preview_checkbox2 = QCheckBox("Enable feature B")
-        preview_frame_layout.addWidget(self.preview_checkbox2)
-
-        preview_frame_layout.addSpacing(20)
-
-        # Sample text area with scrollbar
-        preview_frame_layout.addWidget(QLabel("Scrollbar Sample:"))
-        self.preview_text = QTextEdit()
-        self.preview_text.setPlainText(
-            "IMG Factory File Browser\n"
-            "======================\n\n"
-            "gta3.img - 1,245 entries\n"
-            "gta_int.img - 892 entries\n"
-            "player.img - 156 entries\n\n"
-            "DFF Models:\n"
-            "• admiral.dff\n"
-            "• banshee.dff\n"
-            "• infernus.dff\n"
-            "• patriot.dff\n"
-            "• rhino.dff\n\n"
-            "TXD Textures:\n"
-            "• admiral.txd\n"
-            "• banshee.txd\n"
-            "• infernus.txd\n\n"
-            "COL Collision:\n"
-            "• vehicles.col\n"
-            "• buildings.col\n"
-            "• peds.col\n\n"
-            "Total files: 2,293\n"
-            "Total size: 1.2 GB\n"
-            "RW Version: 3.6.0.0\n"
-        )
-        self.preview_text.setMaximumHeight(150)
-        preview_frame_layout.addWidget(self.preview_text)
-
-        preview_frame_layout.addSpacing(20)
-
-        # Sample splitter
-        preview_frame_layout.addWidget(QLabel("Splitter Sample:"))
-        self.preview_splitter = QSplitter(Qt.Orientation.Horizontal)
-        left_sample = QLabel("Left Panel")
-        left_sample.setFrameStyle(QFrame.Shape.Box)
-        left_sample.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        left_sample.setMinimumHeight(80)
-        right_sample = QLabel("Right Panel")
-        right_sample.setFrameStyle(QFrame.Shape.Box)
-        right_sample.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        right_sample.setMinimumHeight(80)
-        self.preview_splitter.addWidget(left_sample)
-        self.preview_splitter.addWidget(right_sample)
-        preview_frame_layout.addWidget(self.preview_splitter)
-
-        preview_frame_layout.addStretch()
-
-        preview_layout.addWidget(self.preview_frame)
-
-        self.gadgets_splitter.addWidget(preview_panel)
-
-        # Set initial splitter sizes (40% controls, 60% preview)
-        self.gadgets_splitter.setSizes([400, 600])
-
-        main_layout.addWidget(self.gadgets_splitter)
-
-        # Initial preview update
-        self._update_gadget_preview()
-
-        return tab
-
-
-    def _update_gadget_preview(self): #vers 2
-        """Update live preview with current gadget settings"""
-        if not hasattr(self, 'preview_frame'):
-            return
-
-        # Get current theme colors
-        theme_colors = self.app_settings.get_theme_colors()
-
-        # Collect gadget settings
-        button_radius = self.button_radius_slider.value()
-        button_height = self.button_height_spin.value()
-        button_h_padding = self.button_h_padding_spin.value()
-        button_v_padding = self.button_v_padding_spin.value()
-
-        slider_height = self.slider_height_spin.value()
-        slider_handle_size = self.slider_handle_size.value()
-        slider_handle_radius = self.slider_handle_radius.value()
-
-        checkbox_size = self.checkbox_size_spin.value()
-        checkbox_radius = self.checkbox_radius_slider.value()
-
-        scrollbar_width = self.scrollbar_width_slider.value()
-        scrollbar_radius = self.scrollbar_handle_radius.value()
-
-        splitter_width = self.splitter_width_slider.value()
-        splitter_radius = self.splitter_radius_slider.value()
-        show_grip = self.splitter_show_grip.isChecked()
-
-        panel_opacity = self.panel_opacity_slider.value()
-        enable_animations = self.enable_animations.isChecked()
-
-        # Build button stylesheet
-        button_style = f"""
-        QPushButton {{
-            background-color: {theme_colors.get('button_normal', '#e0e0e0')};
-            color: {theme_colors.get('text_primary', '#000000')};
-            border: 1px solid {theme_colors.get('border', '#cccccc')};
-            border-radius: {button_radius}px;
-            padding: {button_v_padding}px {button_h_padding}px;
-            min-height: {button_height}px;
-            font-weight: bold;
-        }}
-        QPushButton:hover {{
-            background-color: {theme_colors.get('button_hover', '#d0d0d0')};
-        }}
-        QPushButton:pressed {{
-            background-color: {theme_colors.get('button_pressed', '#b0b0b0')};
-        }}
-        """
-
-        # Apply to preview buttons
-        if hasattr(self, 'preview_btn_normal'):
-            self.preview_btn_normal.setStyleSheet(button_style)
-
-        if hasattr(self, 'preview_btn_primary'):
-            primary_style = button_style.replace(
-                theme_colors.get('button_normal', '#e0e0e0'),
-                theme_colors.get('action_export', '#e8f5e8')
-            )
-            self.preview_btn_primary.setStyleSheet(primary_style)
-
-        if hasattr(self, 'preview_btn_danger'):
-            danger_style = button_style.replace(
-                theme_colors.get('button_normal', '#e0e0e0'),
-                theme_colors.get('action_remove', '#ffebee')
-            )
-            self.preview_btn_danger.setStyleSheet(danger_style)
-
-        # Build slider stylesheet
-        slider_style = f"""
-        QSlider::groove:horizontal {{
-            height: {slider_height}px;
-            background: {theme_colors.get('bg_tertiary', '#e0e0e0')};
-            border: 1px solid {theme_colors.get('border', '#d0d0d0')};
-            border-radius: {slider_height // 2}px;
-        }}
-        QSlider::handle:horizontal {{
-            background: {theme_colors.get('accent_primary', '#0078d4')};
-            border: 1px solid {theme_colors.get('accent_secondary', '#0066b8')};
-            width: {slider_handle_size}px;
-            height: {slider_handle_size}px;
-            margin: -{(slider_handle_size - slider_height) // 2}px 0;
-            border-radius: {slider_handle_radius}px;
-        }}
-        QSlider::handle:horizontal:hover {{
-            background: {theme_colors.get('accent_secondary', '#0066b8')};
-        }}
-        """
-
-        if hasattr(self, 'preview_slider_h'):
-            self.preview_slider_h.setStyleSheet(slider_style)
-
-        # Build checkbox stylesheet
-        checkbox_style = f"""
-        QCheckBox::indicator {{
-            width: {checkbox_size}px;
-            height: {checkbox_size}px;
-            border: 2px solid {theme_colors.get('border', '#d0d0d0')};
-            border-radius: {checkbox_radius}px;
-            background-color: {theme_colors.get('bg_primary', '#ffffff')};
-        }}
-        QCheckBox::indicator:checked {{
-            background-color: {theme_colors.get('accent_primary', '#0078d4')};
-            border-color: {theme_colors.get('accent_primary', '#0078d4')};
-            image: url(data:image/svg+xml;base64,PHN2ZyB3aWR0aD0iMTIiIGhlaWdodD0iMTIiIHZpZXdCb3g9IjAgMCAxMiAxMiIgeG1sbnM9Imh0dHA6Ly93d3cudzMub3JnLzIwMDAvc3ZnIj48cGF0aCBkPSJNMTAuNSAyLjVMNC41IDguNSAyIDYiIHN0cm9rZT0id2hpdGUiIHN0cm9rZS13aWR0aD0iMiIgZmlsbD0ibm9uZSIvPjwvc3ZnPg==);
-        }}
-        QCheckBox::indicator:hover {{
-            border-color: {theme_colors.get('accent_primary', '#0078d4')};
-        }}
-        """
-
-        if hasattr(self, 'preview_checkbox1'):
-            self.preview_checkbox1.setStyleSheet(checkbox_style)
-        if hasattr(self, 'preview_checkbox2'):
-            self.preview_checkbox2.setStyleSheet(checkbox_style)
-
-        # Build scrollbar stylesheet
-        scrollbar_style = f"""
-        QScrollBar:vertical {{
-            width: {scrollbar_width}px;
-            background-color: {theme_colors.get('scrollbar_background', '#f0f0f0')};
-            border: 1px solid {theme_colors.get('scrollbar_border', '#d0d0d0')};
-        }}
-        QScrollBar::handle:vertical {{
-            background-color: {theme_colors.get('scrollbar_handle', '#c0c0c0')};
-            border-radius: {scrollbar_radius}px;
-            min-height: 20px;
-        }}
-        QScrollBar::handle:vertical:hover {{
-            background-color: {theme_colors.get('scrollbar_handle_hover', '#a0a0a0')};
-        }}
-        QScrollBar::handle:vertical:pressed {{
-            background-color: {theme_colors.get('scrollbar_handle_pressed', '#909090')};
-        }}
-        QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical {{
-            height: 0px;
-        }}
-        """
-
-        if hasattr(self, 'preview_text'):
-            self.preview_text.setStyleSheet(scrollbar_style)
-
-        # Build splitter stylesheet
-        grip_dots = ""
-        if show_grip:
-            grip_dots = f"""
-            QSplitter::handle:horizontal {{
-                background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
-                    stop:0.4 {theme_colors.get('bg_secondary', '#f0f0f0')},
-                    stop:0.5 {theme_colors.get('border', '#d0d0d0')},
-                    stop:0.6 {theme_colors.get('bg_secondary', '#f0f0f0')});
-            }}
-            """
-        else:
-            grip_dots = ""
-
-        splitter_style = f"""
-        QSplitter::handle:horizontal {{
-            background-color: {theme_colors.get('bg_secondary', '#f0f0f0')};
-            border: 1px solid {theme_colors.get('border', '#d0d0d0')};
-            width: {splitter_width}px;
-            border-radius: {splitter_radius}px;
-            margin: 1px;
-        }}
-        {grip_dots}
-        QSplitter::handle:horizontal:hover {{
-            background-color: {theme_colors.get('bg_tertiary', '#e0e0e0')};
-        }}
-        """
-
-        if hasattr(self, 'preview_splitter'):
-            self.preview_splitter.setStyleSheet(splitter_style)
-
-        # Apply to main gadgets splitter too
-        if hasattr(self, 'gadgets_splitter'):
-            self.gadgets_splitter.setStyleSheet(splitter_style)
-
-        # Mark as modified
-        self._gadget_modified = True
-
-
-    def _reset_gadget_styles(self): #vers 3
-        """Reset gadget styles to defaults and update preview"""
-        self.button_shape_combo.setCurrentText("Rounded")
-        self.button_radius_slider.setValue(4)
-        self.button_height_spin.setValue(30)
-        self.button_h_padding_spin.setValue(12)
-        self.button_v_padding_spin.setValue(6)
-
-        self.slider_height_spin.setValue(8)
-        self.slider_handle_size.setValue(16)
-        self.slider_handle_radius.setValue(8)
-
-        self.checkbox_size_spin.setValue(18)
-        self.checkbox_radius_slider.setValue(3)
-
-        self.scrollbar_width_slider.setValue(12)
-        self.scrollbar_handle_radius.setValue(3)
-
-        self.splitter_width_slider.setValue(8)
-        self.splitter_radius_slider.setValue(3)
-        self.splitter_show_grip.setChecked(True)
-
-        self.panel_opacity_slider.setValue(95)
-        self.enable_animations.setChecked(True)
-
-        # Update preview
-        self._update_gadget_preview()
-
-
-    def _collect_gadget_styles(self): #vers 2
-        """Collect current gadget style settings"""
-        return {
-            "button_shape": self.button_shape_combo.currentText(),
-            "button_border_radius": self.button_radius_slider.value(),
-            "button_min_height": self.button_height_spin.value(),
-            "button_padding_horizontal": self.button_h_padding_spin.value(),
-            "button_padding_vertical": self.button_v_padding_spin.value(),
-
-            "slider_height": self.slider_height_spin.value(),
-            "slider_handle_size": self.slider_handle_size.value(),
-            "slider_handle_radius": self.slider_handle_radius.value(),
-
-            "checkbox_size": self.checkbox_size_spin.value(),
-            "checkbox_border_radius": self.checkbox_radius_slider.value(),
-
-            "scrollbar_width": self.scrollbar_width_slider.value(),
-            "scrollbar_handle_radius": self.scrollbar_handle_radius.value(),
-
-            "splitter_handle_width": self.splitter_width_slider.value(),
-            "splitter_border_radius": self.splitter_radius_slider.value(),
-            "splitter_show_grip": self.splitter_show_grip.isChecked(),
-
-            "panel_opacity": self.panel_opacity_slider.value(),
-            "enable_animations": self.enable_animations.isChecked()
-        }
-
-
-    def _browse_background_image(self, target): #vers 1
-        """Browse for background image"""
-        file_path, _ = QFileDialog.getOpenFileName(
-            self,
-            f"Select {target.capitalize()} Background Image",
-            "",
-            "Images (*.png *.jpg *.jpeg *.bmp);;All Files (*)"
-        )
-
-        if file_path:
-            if target == "panel":
-                self.panel_bg_path.setText(file_path)
-            elif target == "button":
-                self.button_bg_path.setText(file_path)
-            self._on_gadget_changed()
-
-
-    def _clear_background_image(self, target): #vers 1
-        """Clear background image"""
-        if target == "panel":
-            self.panel_bg_path.clear()
-        elif target == "button":
-            self.button_bg_path.clear()
-        self._on_gadget_changed()
-
-
-    def _preview_gadget_styles(self): #vers 1
-        """Preview gadget style changes"""
-        # Collect current gadget settings
-        gadget_styles = self._collect_gadget_styles()
-
-        # Apply to current dialog as preview
-        self._apply_gadget_styles_to_dialog(gadget_styles)
-
-        QMessageBox.information(
-            self,
-            "Preview Applied",
-            "Gadget styles have been applied to this dialog as a preview.\n"
-            "Click 'Save' to apply to theme, or 'Cancel' to discard."
-        )
-
-
-    def _apply_gadget_styles_to_dialog(self, styles): #vers 1
-        """Apply gadget styles to current dialog for preview"""
-        # This would generate and apply stylesheet based on gadget settings
-        # Implementation depends on how you want to apply these styles
-        pass
-
-
-    def _create_buttons_tab_v2(self): #vers 2
-        """Buttons tab — style selector with live preview + per-panel tint colours."""
-        from PyQt6.QtWidgets import (QScrollArea, QGridLayout, QFrame, QSizePolicy)
-        from PyQt6.QtGui import QColor, QPainter, QLinearGradient, QPen
-        from PyQt6.QtCore import QRect
-
-        tab = QWidget()
-        root = QVBoxLayout(tab)
-        root.setSpacing(6)
-
-        #    Size controls                                                  
-        size_group = QGroupBox("Button & Titlebar Sizes")
-        size_group.setAutoFillBackground(True)
-        szl = QGridLayout(size_group)
-        szl.setColumnStretch(1, 1)
-
-        def _spinbox(key, lo, hi, suffix="px"):
-            sp = QSpinBox()
-            sp.setRange(lo, hi)
-            sp.setSuffix(suffix)
-            sp.setValue(self.app_settings.current_settings.get(key, (hi+lo)//2))
-            def _on(v, k=key):
-                self.app_settings.current_settings[k] = v
-                self._apply_button_sizes()
-            sp.valueChanged.connect(_on)
-            return sp
-
-        szl.addWidget(QLabel("Titlebar height:"),    0, 0)
-        self._tb_height_spin = _spinbox("titlebar_button_height", 24, 56)
-        szl.addWidget(self._tb_height_spin,          0, 1)
-
-        szl.addWidget(QLabel("Titlebar button size:"), 1, 0)
-        self._tb_btn_size_spin = _spinbox("titlebar_button_size", 18, 48)
-        szl.addWidget(self._tb_btn_size_spin,         1, 1)
-
-        szl.addWidget(QLabel("Titlebar icon size:"),  2, 0)
-        self._tb_icon_spin = _spinbox("titlebar_icon_size", 12, 36)
-        szl.addWidget(self._tb_icon_spin,             2, 1)
-
-        szl.addWidget(QLabel("Panel button height:"), 3, 0)
-        self._btn_height_spin = _spinbox("button_size", 18, 48)
-        szl.addWidget(self._btn_height_spin,          3, 1)
-
-        root.addWidget(size_group)
-
-        #   Style selector
-        style_group = QGroupBox("Button Style")
-        style_group.setAutoFillBackground(True)
-        sg_lay = QVBoxLayout(style_group)
-
-        STYLES = [
-            ("flat",        "Flat",          "No effect — theme colour only"),
-            ("gradient_h",  "Gradient H",    "Left → Right gradient"),
-            ("gradient_v",  "Gradient V",    "Top → Bottom gradient"),
-            ("gradient_45", "Gradient 45°",  "Diagonal shine (TL → BR)"),
-            ("banded",      "Banded",        "Windows ME style — horizontal highlight band"),
-            ("zen",         "Zen",           "Subtle inner glow, soft rounded edges"),
-            ("indented",    "Indented",      "Sunken / pressed appearance"),
-            ("bump",        "Bump",          "Raised 3-D bevel"),
-            ("amiga_wb",    "Amiga WB",      "Classic Workbench full shine top→bottom"),
-            ("half_shine",  "Half-shine",    "Shine top half, flat bottom"),
-            ("shadow_dark", "Shadow-dark",   "Dark shadow BR, light highlight TL"),
-        ]
-
-        current_style = self.app_settings.current_settings.get("button_style", "flat")
-
-        # Dummy combo for backward compat with _create_button_panel_editor
-        if not hasattr(self, "button_theme_type_combo"):
-            self.button_theme_type_combo = QComboBox()
-            self.button_theme_type_combo.addItems(["Light Theme Buttons", "Dark Theme Buttons"])
-            self.button_theme_type_combo.setVisible(False)
-
-        self._btn_style_radios = {}
-        grid = QGridLayout()
-        grid.setSpacing(4)
-        for i, (key, label, tip) in enumerate(STYLES):
-            rb = QRadioButton(label)
-            rb.setToolTip(tip)
-            rb.setChecked(key == current_style)
-            rb.toggled.connect(lambda checked, k=key: self._on_btn_style_changed(k) if checked else None)
-            self._btn_style_radios[key] = rb
-            grid.addWidget(rb, i // 3, i % 3)
-        sg_lay.addLayout(grid)
-        root.addWidget(style_group)
-
-        #   Live preview
-        preview_group = QGroupBox("Preview")
-        preview_group.setAutoFillBackground(True)
-        pg_lay = QHBoxLayout(preview_group)
-        pg_lay.setSpacing(8)
-
-        self._preview_btns = []
-        for label, colour in [
-            ("Normal",   "#4a7a9b"),
-            ("Hover",    "#5a9abf"),
-            ("Pressed",  "#3a6a8b"),
-            ("Disabled", "#888888"),
-            ("Save",     "#4a2d4a"),
-            ("Danger",   "#7a2d2d"),
-        ]:
-            b = QPushButton(label)
-            b.setFixedHeight(28)
-            b.setEnabled(label != "Disabled")
-            self._preview_btns.append((b, colour))
-            pg_lay.addWidget(b)
-
-        root.addWidget(preview_group)
-        self._update_btn_style_preview()
-
-        #   Tint on/off
-        tint_group = QGroupBox("Workflow Colour Tints")
-        tint_group.setAutoFillBackground(True)
-        tg_lay = QVBoxLayout(tint_group)
-        self._tint_enabled_cb = QCheckBox("Enable workflow colour tints on buttons")
-        self._tint_enabled_cb.setChecked(
-            self.app_settings.current_settings.get("use_pastel_buttons", True))
-        self._tint_enabled_cb.setToolTip(
-            "Colours aid workflow — e.g. pink=save, blue=open. Can be disabled here.")
-        tg_lay.addWidget(self._tint_enabled_cb)
-        root.addWidget(tint_group)
-
-        #   Per-panel tint colours
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        sw = QWidget(); sl = QVBoxLayout(sw); sl.setSpacing(8)
-
-        self.button_panels_tabs = QTabWidget()
-
-        img_files_tab = self._create_button_panel_editor("img_files", [
-            ("Create",       "create_action"),
-            ("Open",         "open_action"),
-            ("Hybrid Load",  "open_action"),
-            ("Scan Folder",  "open_action"),
-            ("Reload",       "reload_action"),
-            ("Encrypt",      "build_action"),
-            ("Close",        "close_action"),
-            ("Rebuild",      "build_action"),
-            ("Save Entry",   "save_action"),
-            ("Merge",        "merge_action"),
-            ("Convert",      "convert_action"),
-        ])
-        self.button_panels_tabs.addTab(img_files_tab, "IMG Files")
-
-        file_entries_tab = self._create_button_panel_editor("file_entries", [
-            ("Import",       "import_action"),
-            ("Export",       "export_action"),
-            ("Remove",       "remove_action"),
-            ("Refresh",      "reload_action"),
-            ("Dump",         "merge_action"),
-            ("Extract",      "export_action"),
-            ("Rename",       "edit_action"),
-            ("Select",       "select_action"),
-        ])
-        self.button_panels_tabs.addTab(file_entries_tab, "File Entries")
-
-        editing_tab = self._create_button_panel_editor("editing_options", [
-            ("Col Edit",     "editor_col"),
-            ("Txd Edit",     "editor_txd"),
-            ("Dff Edit",     "editor_dff"),
-            ("Ipf Edit",     "editor_data"),
-            ("IDE Edit",     "editor_data"),
-            ("IPL Edit",     "editor_map"),
-            ("Dat Edit",     "editor_data"),
-            ("Radar Map",    "editor_map"),
-            ("Paths Map",    "editor_map"),
-            ("Waterpro",     "editor_data"),
-            ("Weather",      "editor_data"),
-            ("Handling",     "editor_vehicle"),
-        ])
-        self.button_panels_tabs.addTab(editing_tab, "Editing Options")
-
-        sl.addWidget(self.button_panels_tabs)
-        scroll.setWidget(sw)
-        root.addWidget(scroll, 1)
-
-        #   Actions
-        act = QHBoxLayout()
-        rst = QPushButton("Reset to Theme Defaults")
-        rst.clicked.connect(self._reset_button_colors_to_defaults)
-        act.addWidget(rst)
-        act.addStretch()
-        root.addLayout(act)
-
-        return tab
-
-
-    def _on_btn_style_changed(self, style_key): #vers 1
-        """Store selected button style and refresh preview."""
-        self.app_settings.current_settings["button_style"] = style_key
-        self._update_btn_style_preview()
-
-
-    def _apply_button_sizes(self): #vers 2
-        """Apply titlebar + button size settings immediately and auto-save to JSON
-        so other apps (COL, TXD, Model etc.) pick up the change next launch."""
-        cs = self.app_settings.current_settings
-        tb_h   = cs.get("titlebar_button_height", 25)
-        btn_sz = cs.get("titlebar_button_size",   25)
-        ico_sz = cs.get("titlebar_icon_size",      20)
-
-        # Resize dialog titlebar
-        if hasattr(self, "dialog_titlebar"):
-            self.dialog_titlebar.setFixedHeight(max(tb_h, btn_sz + 4))
-
-        # Resize all titlebar buttons
-        from PyQt6.QtCore import QSize
-        for attr in ("_dialog_menu_btn", "_dialog_settings_btn", "_dialog_info_btn",
-                     "_dialog_min_btn", "_dialog_max_btn", "_dialog_close_btn"):
-            btn = getattr(self, attr, None)
-            if btn:
-                btn.setFixedSize(btn_sz, btn_sz)
-                btn.setIconSize(QSize(ico_sz, ico_sz))
-
-        # Auto-save so all other apps see the new sizes on next launch
-        try:
-            self.app_settings.save_settings()
-        except Exception:
-            pass
-
-    def _update_btn_style_preview(self): #vers 1
-        """Apply current button_style to the preview buttons."""
-        if not hasattr(self, "_preview_btns"):
-            return
-        style_key = self.app_settings.current_settings.get("button_style", "flat")
-        for btn, base_color in self._preview_btns:
-            btn.setStyleSheet(self._build_btn_stylesheet(style_key, base_color))
-
-
-    def _build_btn_stylesheet(self, style: str, base: str) -> str: #vers 1
-        """Generate a QPushButton stylesheet for the given style + base colour."""
-        from PyQt6.QtGui import QColor
-        c = QColor(base)
-        light = c.lighter(140).name()
-        dark  = c.darker(130).name()
-        mid   = c.name()
-        shine = QColor(255, 255, 255, 80)
-
-        if style == "flat":
-            return f"QPushButton {{ background: {mid}; border: 1px solid {dark}; border-radius: 3px; }}"
-
-        elif style == "gradient_h":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:0,"
-                    f"stop:0 {light}, stop:1 {dark}); border: 1px solid {dark}; border-radius:3px; }}")
-
-        elif style == "gradient_v":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    f"stop:0 {light}, stop:1 {dark}); border: 1px solid {dark}; border-radius:3px; }}")
-
-        elif style == "gradient_45":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:1,y2:1,"
-                    f"stop:0 {light}, stop:0.5 {mid}, stop:1 {dark}); "
-                    f"border: 1px solid {dark}; border-radius:3px; }}")
-
-        elif style == "banded":
-            # Win ME style — highlight band at ~30%
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    f"stop:0 {light}, stop:0.25 white, stop:0.30 {light},"
-                    f"stop:0.31 {mid}, stop:1 {dark}); "
-                    f"border: 1px solid {dark}; border-radius:2px; }}")
-
-        elif style == "zen":
-            return (f"QPushButton {{ background: {mid}; border: 1px solid {dark}; "
-                    f"border-radius: 6px; "
-                    f"padding: 2px; }}"
-                    f"QPushButton:hover {{ background: {light}; }}")
-
-        elif style == "indented":
-            return (f"QPushButton {{ background: {dark}; "
-                    f"border-top: 2px solid {QColor(base).darker(160).name()}; "
-                    f"border-left: 2px solid {QColor(base).darker(160).name()}; "
-                    f"border-bottom: 1px solid {light}; "
-                    f"border-right: 1px solid {light}; border-radius:2px; }}")
-
-        elif style == "bump":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    f"stop:0 {light}, stop:1 {dark}); "
-                    f"border-top: 2px solid {light}; "
-                    f"border-left: 2px solid {light}; "
-                    f"border-bottom: 2px solid {dark}; "
-                    f"border-right: 2px solid {dark}; border-radius:2px; }}")
-
-        elif style == "amiga_wb":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    f"stop:0 white, stop:0.15 {light}, stop:0.85 {dark}, stop:1 black); "
-                    f"color: white; border: 1px solid black; border-radius:1px; }}")
-
-        elif style == "half_shine":
-            return (f"QPushButton {{ background: qlineargradient(x1:0,y1:0,x2:0,y2:1,"
-                    f"stop:0 white, stop:0.48 {light}, stop:0.49 {mid}, stop:1 {mid}); "
-                    f"border: 1px solid {dark}; border-radius:3px; }}")
-
-        elif style == "shadow_dark":
-            return (f"QPushButton {{ background: {mid}; "
-                    f"border-top: 2px solid {light}; "
-                    f"border-left: 2px solid {light}; "
-                    f"border-bottom: 2px solid {QColor(base).darker(180).name()}; "
-                    f"border-right: 2px solid {QColor(base).darker(180).name()}; "
-                    f"border-radius:2px; }}")
-
-        return f"QPushButton {{ background: {mid}; }}"
-
-
-    def _create_buttons_tab(self): #vers 1
-        """Create buttons customization tab with light/dark sub-tabs"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>Customize Button Colors:</b><br>"
-            "Edit colors for each button panel. Colors are saved per theme.<br>"
-            "Light themes use pastel colors, dark themes use solid colors."
-        )
-        info_label.setWordWrap(True)
-        layout.addWidget(info_label)
-
-        # Light/Dark theme toggle
-        theme_type_group = QGroupBox("Button Color Mode")
-        theme_type_group.setAutoFillBackground(True)
-        theme_type_layout = QHBoxLayout(theme_type_group)
-
-        theme_type_layout.addWidget(QLabel("Editing colors for:"))
-        self.button_theme_type_combo = QComboBox()
-        self.button_theme_type_combo.addItems(["Light Theme Buttons", "Dark Theme Buttons"])
-        self.button_theme_type_combo.currentTextChanged.connect(self._on_button_theme_type_changed)
-        theme_type_layout.addWidget(self.button_theme_type_combo)
-        theme_type_layout.addStretch()
-
-        layout.addWidget(theme_type_group)
-
-        # Sub-tabs for different button panels
-        self.button_panels_tabs = QTabWidget()
-
-        # IMG Files panel
-        img_files_tab = self._create_button_panel_editor("img_files", [
-            ("Open",         "open"),
-            ("Hybrid Load",  "hybrid_load"),
-            ("Scan Folder",  "scan_folder"),
-            ("Close",        "close"),
-            ("Close All",    "close_all"),
-            ("Rebuild",      "rebuild"),
-            ("Save Entry",   "save_entry"),
-            ("Rebuild All",  "rebuild_all"),
-            ("Merge",        "merge"),
-            ("Split",        "split"),
-            ("Convert",      "convert")
-        ])
-        self.button_panels_tabs.addTab(img_files_tab, "IMG Files Buttons")
-
-        # File Entries panel
-        file_entries_tab = self._create_button_panel_editor("file_entries", [
-            ("Import", "import"),
-            ("Import via", "import_via"),
-            ("Export", "export"),
-            ("Export via", "export_via"),
-            ("Remove", "remove"),
-            ("Remove All", "remove_all"),
-            ("Refresh", "update"),
-            ("Quick Export", "quick_export"),
-            ("Pin selected", "pin")
-        ])
-        self.button_panels_tabs.addTab(file_entries_tab, "File Entries Buttons")
-
-        # Editing Options panel
-        editing_options_tab = self._create_button_panel_editor("editing_options", [
-            ("Col Edit", "col_edit"),
-            ("Txd Edit", "txd_edit"),
-            ("Dff Edit", "dff_edit"),
-            ("Ipf Edit", "ipf_edit"),
-            ("IPL Edit", "ipl_edit"),
-            ("IDE Edit", "ide_edit"),
-            ("Dat Edit", "dat_edit"),
-            ("Zons Edit", "zons_edit"),
-            ("Weap Edit", "weap_edit"),
-            ("Vehi Edit", "vehi_edit"),
-            ("Radar Map", "radar_map"),
-            ("Paths Map", "paths_map"),
-            ("Waterpro", "waterpro")
-        ])
-        self.button_panels_tabs.addTab(editing_options_tab, "Editing Options Buttons")
-
-        layout.addWidget(self.button_panels_tabs)
-
-        # Action buttons
-        actions_layout = QHBoxLayout()
-
-        reset_btn = QPushButton("Reset to Theme Defaults")
-        reset_btn.clicked.connect(self._reset_button_colors_to_defaults)
-        actions_layout.addWidget(reset_btn)
-
-        actions_layout.addStretch()
-
-        preview_btn = QPushButton("Preview Button Colors")
-        preview_btn.clicked.connect(self._preview_button_colors)
-        actions_layout.addWidget(preview_btn)
-
-        layout.addLayout(actions_layout)
-
-        return tab
-
-    def _create_button_panel_editor(self, panel_id, buttons): #vers 1
-        """Create editor for a specific button panel"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-
-        scroll_area = QScrollArea()
-        scroll_area.setWidgetResizable(True)
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-
-        # Store button color editors
-        if not hasattr(self, 'button_color_editors'):
-            self.button_color_editors = {}
-
-        self.button_color_editors[panel_id] = {}
-
-        for button_text, button_action in buttons:
-            button_key = f"{panel_id}_{button_action}"
-
-            # Get default color
-            default_colors = self._get_default_button_colors()
-            try:
-                from PyQt6.QtGui import QColor
-                _tc = self.app_settings.get_theme_colors() or {}
-                _bg = _tc.get("bg_primary", "#1a1a2e")
-                is_light = QColor(_bg).lightness() > 128
-            except Exception:
-                is_light = False
-            color_key = f"button_{panel_id}_{button_action}_{'light' if is_light else 'dark'}"
-            default_color = self.app_settings.current_settings.get(color_key, default_colors.get(button_action, "#E3F2FD"))
-
-            # Create color editor
-            editor_group = QGroupBox(button_text)
-            editor_layout = QHBoxLayout(editor_group)
-
-            # Color preview
-            color_preview = QLabel()
-            color_preview.setFixedSize(40, 30)
-            color_preview.setStyleSheet(f"background-color: {default_color}; border: 1px solid #999;")
-            editor_layout.addWidget(color_preview)
-
-            # Color input
-            color_input = QLineEdit(default_color)
-            color_input.setMaximumWidth(100)
-            color_input.textChanged.connect(
-                lambda c, key=button_key, prev=color_preview: self._on_button_color_changed(key, c, prev)
-            )
-            editor_layout.addWidget(color_input)
-
-            # Pick button
-            pick_btn = QPushButton("Pick Color")
-            pick_btn.clicked.connect(
-                lambda checked, inp=color_input: self._pick_button_color(inp)
-            )
-            editor_layout.addWidget(pick_btn)
-
-            editor_layout.addStretch()
-
-            scroll_layout.addWidget(editor_group)
-
-            # Store for later access
-            self.button_color_editors[panel_id][button_action] = {
-                'preview': color_preview,
-                'input': color_input,
-                'key': button_key
-            }
-
-        scroll_area.setWidget(scroll_widget)
-        layout.addWidget(scroll_area)
-
-        return widget
-
-    def _get_default_button_colors(self): #vers 3
-        """Get default button colors based on current theme (light/dark)"""
-        # Detect light/dark from bg_primary colour luminance
-        try:
-            from PyQt6.QtGui import QColor
-            tc = self.app_settings.get_theme_colors() or {}
-            bg = tc.get("bg_primary", "#1a1a2e")
-            is_light = QColor(bg).lightness() > 128
-        except Exception:
-            is_light = False
-
-        if is_light:
-            # Light theme - Pastel colors
-            return {
-                "open": "#E3F2FD",
-                "close": "#FFF3E0",
-                "close_all": "#FFF3E0",
-                "rebuild": "#E8F5E8",
-                "save_entry": "#E8F5E8",
-                "rebuild_all": "#E8F5E8",
-                "merge": "#F3E5F5",
-                "split": "#F3E5F5",
-                "convert": "#FFF8E1",
-                "import": "#E1F5FE",
-                "import_via": "#E1F5FE",
-                "export": "#E0F2F1",
-                "export_via": "#E0F2F1",
-                "remove": "#FFEBEE",
-                "remove_all": "#FFEBEE",
-                "update": "#F9FBE7",
-                "quick_export": "#E0F2F1",
-                "pin": "#FCE4EC",
-                "col_edit": "#FFE0B2",
-                "txd_edit": "#E8EAF6",
-                "dff_edit": "#F1F8E9",
-                "ipf_edit": "#FFF3E0",
-                "ipl_edit": "#FFEBEE",
-                "ide_edit": "#E0F2F1",
-                "dat_edit": "#F3E5F5",
-                "zons_edit": "#E1F5FE",
-                "weap_edit": "#FFF8E1",
-                "vehi_edit": "#E8F5E8",
-                "radar_map": "#FCE4EC",
-                "paths_map": "#F9FBE7",
-                "waterpro": "#E3F2FD"
-            }
-        else:
-            # Dark theme - Solid darker colors
-            return {
-                "open": "#1a3a52",
-                "close": "#4a3d2d",
-                "close_all": "#4a3d2d",
-                "rebuild": "#2d4a2d",
-                "save_entry": "#2d4a2d",
-                "rebuild_all": "#2d4a2d",
-                "merge": "#3d2d4a",
-                "split": "#3d2d4a",
-                "convert": "#4a4a2d",
-                "import": "#1a3a52",
-                "import_via": "#1a3a52",
-                "export": "#1a4a44",
-                "export_via": "#1a4a44",
-                "remove": "#4a2d2d",
-                "remove_all": "#4a2d2d",
-                "update": "#4a4a2d",
-                "quick_export": "#1a4a44",
-                "pin": "#4a2d3d",
-                "col_edit": "#4a3d2d",
-                "txd_edit": "#2d2d4a",
-                "dff_edit": "#3a4a2d",
-                "ipf_edit": "#4a4a2d",
-                "ipl_edit": "#4a2d2d",
-                "ide_edit": "#1a4a44",
-                "dat_edit": "#3d2d4a",
-                "zons_edit": "#1a3a52",
-                "weap_edit": "#4a4a2d",
-                "vehi_edit": "#2d4a2d",
-                "radar_map": "#4a2d3d",
-                "paths_map": "#4a4a2d",
-                "waterpro": "#1a3a52"
-            }
-
-    def _on_button_color_changed(self, button_key, hex_color, preview_label): #vers 1
-        """Handle button color changes"""
-        # Update preview
-        preview_label.setStyleSheet(f"background-color: {hex_color}; border: 1px solid #999;")
-
-        # Store in settings
-        if not hasattr(self, '_modified_button_colors'):
-            self._modified_button_colors = {}
-        self._modified_button_colors[button_key] = hex_color
-
-    def _pick_button_color(self, color_input): #vers 1
-        """Open color picker for button"""
-        current_color = QColor(color_input.text())
-        color = QColorDialog.getColor(current_color, self, "Pick Button Color")
-        if color.isValid():
-            color_input.setText(color.name())
-
-    def _on_button_theme_type_changed(self, theme_type): #vers 2
-        """No-op — theme type now derived from _is_dark_theme()."""
-        pass
-
-    def _toggle_instant_apply(self, enabled: bool):
-        """Enhanced instant apply toggle"""
-        if enabled:
-            current_theme = self.demo_theme_combo.currentText()
-            self._apply_demo_theme(current_theme)
-            self.preview_status.setText("Instant apply: ON")
-            self.demo_log.append("Instant apply enabled")
-        else:
-            self.preview_status.setText("Instant apply: OFF")
-            self.demo_log.append("Instant apply disabled")
-
-
-    def _change_preview_scope(self, scope: str):
-        """Change preview scope"""
-        self.demo_log.append(f"Preview scope: {scope}")
-        current_theme = self.demo_theme_combo.currentText()
-        self._apply_demo_theme(current_theme)
-
-
-    def _update_theme_info(self):
-        """Update theme information display"""
-        current_theme = self.demo_theme_combo.currentText()
-        if current_theme in self.app_settings.themes:
-            theme_data = self.app_settings.themes[current_theme]
-
-            info_text = f"""
-            <b>{theme_data.get('name', current_theme)}</b><br>
-            <i>{theme_data.get('description', 'No description available')}</i><br><br>
-
-            <b>Colors:</b><br>
-            • Primary: {theme_data['colors'].get('accent_primary', 'N/A')}<br>
-            • Background: {theme_data['colors'].get('bg_primary', 'N/A')}<br>
-            • Text: {theme_data['colors'].get('text_primary', 'N/A')}<br>
-
-            <b>Category:</b> {theme_data.get('category', 'Standard')}<br>
-            <b>Author:</b> {theme_data.get('author', 'Unknown')}
-            """
-
-            if hasattr(self, 'theme_info_label'):
-                self.theme_info_label.setText(info_text)
-
-
-    def _reset_button_colors_to_defaults(self): #vers 1
-        """Reset all button colors to theme defaults"""
-        reply = QMessageBox.question(
-            self, "Reset Button Colors",
-            "Reset all button colors to default values?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            default_colors = self._get_default_button_colors()
-
-            for panel_id, editors in self.button_color_editors.items():
-                for button_action, editor_dict in editors.items():
-                    default_color = default_colors.get(button_action, "#E3F2FD")
-                    editor_dict['input'].setText(default_color)
-
-            QMessageBox.information(self, "Reset Complete", "Button colors reset to defaults")
-
-    def _preview_button_colors(self): #vers 1
-        """Preview button color changes"""
-        QMessageBox.information(
-            self, "Button Preview",
-            "Button color preview will be applied when you click 'Apply'.\n\n"
-            "Current button colors have been updated in the editors."
-        )
-
-    def _collect_current_button_colors(self): #vers 1
-        """Collect current button panel colors for theme saving"""
-        button_panels = {
-            "img_files": [],
-            "file_entries": [],
-            "editing_options": []
-        }
-
-        # Check if we have button color editors
-        if not hasattr(self, 'button_color_editors'):
-            return button_panels
-
-        # Determine if we're using light or dark colors
-        is_light = getattr(self, 'button_theme_type_combo', None)
-        is_light = is_light.currentText() == "Light Theme Buttons" if is_light else True
-
-        # Get button definitions
-        button_definitions = {
-            "img_files": [
-                ("Open", "open"), ("Close", "close"), ("Close All", "close_all"),
-                ("Rebuild", "rebuild"), ("Save Entry...", "save_entry"),
-                ("Rebuild All", "rebuild_all"), ("Merge", "merge"),
-                ("Split", "split"), ("Convert", "convert")
-            ],
-            "file_entries": [
-                ("Import", "import"), ("Import via", "import_via"),
-                ("Export", "export"), ("Export via", "export_via"),
-                ("Remove", "remove"), ("Remove All", "remove_all"),
-                ("Refresh", "update"), ("Quick Export", "quick_export"),
-                ("Pin selected", "pin")
-            ],
-            "editing_options": [
-                ("Col Edit", "col_edit"), ("Txd Edit", "txd_edit"),
-                ("Dff Edit", "dff_edit"), ("Ipf Edit", "ipf_edit"),
-                ("IPL Edit", "ipl_edit"), ("IDE Edit", "ide_edit"),
-                ("Dat Edit", "dat_edit"), ("Zons Edit", "zons_edit"),
-                ("Weap Edit", "weap_edit"), ("Vehi Edit", "vehi_edit"),
-                ("Radar Map", "radar_map"), ("Paths Map", "paths_map"),
-                ("Waterpro", "waterpro")
-            ]
-        }
-
-        # Collect colors from editors
-        for panel_id, button_list in button_definitions.items():
-            for button_text, button_action in button_list:
-                # Get color from editor or settings
-                color = "#E3F2FD"  # Default
-
-                if panel_id in self.button_color_editors:
-                    if button_action in self.button_color_editors[panel_id]:
-                        editor = self.button_color_editors[panel_id][button_action]
-                        color = editor['input'].text()
-
-                # Add to button panel
-                button_panels[panel_id].append({
-                    "text": button_text,
-                    "action": button_action,
-                    "icon": f"edit-{button_action}",  # Icon placeholder
-                    "color": color
-                })
-
-        return button_panels
-
-
-    def _create_demo_tab(self) -> QWidget:
-        """Create improved demo tab with better layout"""
-        tab = QWidget()
-        main_layout = QHBoxLayout(tab)  # Changed to horizontal for better space usage
-
-        # Left column - Controls
-        left_widget = QWidget()
-        left_layout = QVBoxLayout(left_widget)
-        left_widget.setMaximumWidth(300)
-
-        # Theme Selection Group
-        theme_group = QGroupBox("Theme Selection")
-        theme_group.setAutoFillBackground(True)
-        theme_layout = QVBoxLayout(theme_group)
-
-        # Current theme display
-        current_layout = QHBoxLayout()
-        current_layout.addWidget(QLabel("Active Theme:"))
-        self.current_theme_label = QLabel(self.app_settings.current_settings["theme"])
-        self.current_theme_label.setStyleSheet("font-weight: bold; color: #2E7D32;")
-        current_layout.addWidget(self.current_theme_label)
-        current_layout.addStretch()
-        theme_layout.addLayout(current_layout)
-
-        # Theme selector
-        preview_layout = QHBoxLayout()
-        preview_layout.addWidget(QLabel("Preview:"))
-        self.demo_theme_combo = QComboBox()
-        available_themes = list(self.app_settings.themes.keys())
-        self.demo_theme_combo.addItems(available_themes)
-        refresh_themes_btn = QPushButton("Refresh Themes")
-        refresh_themes_btn.setToolTip("Reload themes from apps.themes. folder")
-        refresh_themes_btn.clicked.connect(self.refresh_themes_in_dialog)
-        self.demo_theme_combo.setCurrentText(self.app_settings.current_settings["theme"])
-        self.demo_theme_combo.currentTextChanged.connect(self._preview_theme_instantly)
-
-        preview_layout.addWidget(self.demo_theme_combo)
-        theme_layout.addLayout(preview_layout)
-
-        left_layout.addWidget(theme_group)
-
-        # Real-time Controls Group
-        controls_group = QGroupBox("Live Controls")
-        controls_group.setAutoFillBackground(True)
-        controls_layout = QVBoxLayout(controls_group)
-
-        # Instant apply toggle
-        self.instant_apply_check = QCheckBox("Apply changes instantly")
-        self.instant_apply_check.setChecked(True)
-        self.instant_apply_check.toggled.connect(self._toggle_instant_apply)
-        controls_layout.addWidget(self.instant_apply_check)
-
-        # Auto-preview toggle
-        self.auto_preview_check = QCheckBox("Auto-preview on selection")
-        self.auto_preview_check.setChecked(True)
-        controls_layout.addWidget(self.auto_preview_check)
-
-        # Preview scope
-        scope_layout = QHBoxLayout()
-        scope_layout.addWidget(QLabel("Preview Scope:"))
-        self.preview_scope_combo = QComboBox()
-        self.preview_scope_combo.addItems(["Demo Only", "Dialog Only", "Full Application"])
-        self.preview_scope_combo.setCurrentIndex(2)  # Full Application
-        self.preview_scope_combo.currentTextChanged.connect(self._change_preview_scope)
-        scope_layout.addWidget(self.preview_scope_combo)
-        controls_layout.addLayout(scope_layout)
-
-        left_layout.addWidget(controls_group)
-
-        # Quick Themes Group
-        quick_group = QGroupBox("🚀 Quick Themes")
-        quick_group.setAutoFillBackground(True)
-        quick_layout = QVBoxLayout(quick_group)
-
-        # Popular themes
-        popular_themes = ["LCARS", "App_Factory", "Deep_Purple", "Cyberpunk", "Matrix"]
-        for theme_name in popular_themes:
-            if theme_name in self.app_settings.themes:
-                quick_btn = QPushButton(f" {theme_name}")
-                quick_btn.clicked.connect(lambda checked, t=theme_name: self._apply_quick_theme(t))
-                quick_btn.setMinimumHeight(35)
-                quick_layout.addWidget(quick_btn)
-
-        # Reset and randomize buttons
-        button_layout = QHBoxLayout()
-        reset_btn = QPushButton("Reset")
-        reset_btn.clicked.connect(self._reset_demo_theme)
-        random_btn = QPushButton("Random")
-        random_btn.clicked.connect(self._random_theme)
-        button_layout.addWidget(reset_btn)
-        button_layout.addWidget(random_btn)
-        quick_layout.addLayout(button_layout)
-
-        left_layout.addWidget(quick_group)
-
-        # Theme Info Group
-        info_group = QGroupBox("Theme Info")
-        info_group.setAutoFillBackground(True)
-        info_layout = QVBoxLayout(info_group)
-
-        self.theme_info_label = QLabel()
-        self.theme_info_label.setWordWrap(True)
-        self.theme_info_label.setMinimumHeight(100)
-        #self.theme_info_label.setStyleSheet("padding: 8px;  border-radius: 4px;")
-        info_layout.addWidget(self.theme_info_label)
-
-        left_layout.addWidget(info_group)
-        left_layout.addStretch()
-
-        main_layout.addWidget(left_widget)
-
-        # Right column - Preview Area
-        right_widget = QWidget()
-        right_layout = QVBoxLayout(right_widget)
-
-        # Preview Header
-        preview_header = QGroupBox("Live Preview - App Factory Interface")
-        preview_header.setAutoFillBackground(True)
-        header_layout = QHBoxLayout(preview_header)
-
-        self.preview_status = QLabel("Ready for preview")
-        self.preview_status.setStyleSheet("color: #4CAF50; font-weight: bold;")
-        header_layout.addWidget(self.preview_status)
-        header_layout.addStretch()
-
-        # Preview controls
-        self.full_preview_btn = QPushButton("Full Preview")
-        self.full_preview_btn.clicked.connect(self._show_full_preview)
-        header_layout.addWidget(self.full_preview_btn)
-
-        right_layout.addWidget(preview_header)
-
-        # Sample App Factory Toolbar
-        toolbar_group = QGroupBox("Sample Toolbar")
-        toolbar_group.setAutoFillBackground(True)
-        toolbar_layout = QGridLayout(toolbar_group)
-
-        self.demo_buttons = []
-        toolbar_buttons = [
-            ("Open IMG", "import", "Open IMG archive"),
-            ("Import Files", "import", "Import files to archive"),
-            ("Export Selected", "export", "Export selected entries"),
-            ("Remove Entry", "remove", "Remove selected entry"),
-            ("Refresh", "update", "Refresh entry list"),
-            ("Convert Format", "convert", "Convert file format"),
-            ("Save Archive", None, "Save current archive"),
-            ("Settings", None, "Open settings dialog")
-        ]
-
-        for i, (text, action_type, tooltip) in enumerate(toolbar_buttons):
-            btn = QPushButton(text)
-            if action_type:
-                btn.setProperty("action-type", action_type)
-            btn.setToolTip(tooltip)
-            btn.setMinimumHeight(35)
-            self.demo_buttons.append(btn)
-            toolbar_layout.addWidget(btn, i // 4, i % 4)
-
-        right_layout.addWidget(toolbar_group)
-
-        # Sample Table
-        table_group = QGroupBox("Sample IMG Entries Table")
-        table_group.setAutoFillBackground(True)
-        table_layout = QVBoxLayout(table_group)
-
-        self.demo_table = QTableWidget(5, 5)
-        self.demo_table.setHorizontalHeaderLabels(["Filename", "Type", "Size", "Version", "Status"])
-        self.demo_table.setMaximumHeight(180)
-
-        # Auto-resize columns
-        self.demo_table.resizeColumnsToContents()
-        table_layout.addWidget(self.demo_table)
-
-        right_layout.addWidget(table_group)
-
-        # Sample Log Output
-        log_group = QGroupBox("Sample Activity Log")
-        log_group.setAutoFillBackground(True)
-        log_layout = QVBoxLayout(log_group)
-
-        self.demo_log = QTextEdit()
-        self.demo_log.setMaximumHeight(120)
-        self.demo_log.setReadOnly(True)
-
-        # Enhanced log content
-        initial_log = """App Factory 1.0 - Live Theme Preview
-Current IMG: sample_archive.img (150 MB)
-Entries loaded: 1,247 files
-Active theme: """ + self.app_settings.current_settings["theme"] + """
-Live preview mode: ACTIVE
-Ready for operations..."""
-
-        self.demo_log.setPlainText(initial_log)
-        log_layout.addWidget(self.demo_log)
-
-        right_layout.addWidget(log_group)
-
-        # Preview Statistics
-        stats_group = QGroupBox("Preview Statistics")
-        stats_group.setAutoFillBackground(True)
-        stats_layout = QGridLayout(stats_group)
-
-        self.stats_labels = {}
-        stats_data = [
-            ("Themes Available:", str(len(available_themes))),
-            ("Preview Changes:", "0"),
-            ("Last Applied:", "None"),
-            ("Performance:", "Excellent")
-        ]
-
-        for i, (label, value) in enumerate(stats_data):
-            stats_layout.addWidget(QLabel(label), i, 0)
-            value_label = QLabel(value)
-            value_label.setStyleSheet("font-weight: bold; color: #1976D2;")
-            self.stats_labels[label] = value_label
-            stats_layout.addWidget(value_label, i, 1)
-
-        right_layout.addWidget(stats_group)
-
-        main_layout.addWidget(right_widget)
-
-        # Initialize preview
-        self._update_theme_info()
-        self._apply_demo_theme(self.app_settings.current_settings["theme"])
-
-        return tab
-
-    def _create_debug_tab(self): #vers 2
-        """Create debug settings tab"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-
-        # Debug Mode Group
-        debug_group = QGroupBox("Debug Mode")
-        debug_group.setAutoFillBackground(True)
-        debug_layout = QVBoxLayout(debug_group)
-
-        self.debug_enabled_check = QCheckBox("Enable debug mode")
-        self.debug_enabled_check.setChecked(
-            self.app_settings.current_settings.get('debug_mode', False)
-        )
-        debug_layout.addWidget(self.debug_enabled_check)
-
-        # Debug Level
-        level_layout = QHBoxLayout()
-        level_layout.addWidget(QLabel("Debug Level:"))
-        self.debug_level_combo = QComboBox()
-        self.debug_level_combo.addItems(["ERROR", "WARNING", "INFO", "DEBUG", "VERBOSE"])
-        self.debug_level_combo.setCurrentText(
-            self.app_settings.current_settings.get('debug_level', 'INFO')
-        )
-        level_layout.addWidget(self.debug_level_combo)
-        level_layout.addStretch()
-        debug_layout.addLayout(level_layout)
-
-        layout.addWidget(debug_group)
-
-        # Debug Categories
-        categories_group = QGroupBox("Debug Categories")
-        categories_group.setAutoFillBackground(True)
-        categories_layout = QGridLayout(categories_group)
-
-        self.debug_categories = {}
-        default_categories = [
-            ('IMG_LOADING', 'IMG file loading'),
-            ('TABLE_POPULATION', 'Table population'),
-            ('BUTTON_ACTIONS', 'Button actions'),
-            ('FILE_OPERATIONS', 'File operations'),
-            ('COL_PARSING', 'COL parsing'),
-            ('THEME_SYSTEM', 'Theme system')
-        ]
-
-        enabled_cats = self.app_settings.current_settings.get('debug_categories', [])
-        for i, (cat_id, cat_name) in enumerate(default_categories):
-            checkbox = QCheckBox(cat_name)
-            checkbox.setChecked(cat_id in enabled_cats)
-            self.debug_categories[cat_id] = checkbox
-            row = i // 2
-            col = i % 2
-            categories_layout.addWidget(checkbox, row, col)
-
-        layout.addWidget(categories_group)
-
-        # Clear log button
-        clear_btn = QPushButton("Clear Debug Log")
-        clear_btn.clicked.connect(self._clear_debug_log)
-        layout.addWidget(clear_btn)
-
-        layout.addStretch()
-        return widget
-
-
-
-    def _update_preview_stats(self):
-        """Update preview statistics"""
-        if hasattr(self, 'stats_labels'):
-            current_count = int(self.stats_labels["Preview Changes:"].text()) + 1
-            self.stats_labels["Preview Changes:"].setText(str(current_count))
-            self.stats_labels["Last Applied:"].setText(self.demo_theme_combo.currentText())
-
-
-    def _show_full_preview(self):
-        """Show full preview window"""
-        QMessageBox.information(self, "Full Preview",
-            "Full preview window would open here!\n\n"
-            "This would show a complete App Factory interface\n"
-            "with the selected theme applied.")
-
-
-    def _preview_theme_instantly(self, theme_name: str):
-        """Enhanced instant preview with better feedback"""
-        if hasattr(self, 'auto_preview_check') and self.auto_preview_check.isChecked():
-            self._apply_demo_theme(theme_name)
-            self._update_theme_info()
-            self._update_preview_stats()
-
-            # Update status
-            self.preview_status.setText(f"Previewing: {theme_name}")
-            self.demo_log.append(f"Theme preview: {theme_name}")
-
-
-    def _apply_demo_theme(self, theme_name: str): #vers 1
-        """Apply theme to demo elements"""
-        if theme_name not in self.app_settings.themes:
-            return
-
-        # Temporarily update settings for preview
-        self.app_settings.current_settings["theme"] = theme_name
-
-        # Apply theme stylesheet
-        stylesheet = self.app_settings.get_stylesheet()
-
-        # Apply to demo widgets if instant apply enabled
-        if hasattr(self, 'instant_apply_check') and self.instant_apply_check.isChecked():
-            self.setStyleSheet(stylesheet)
-            self.themeChanged.emit(theme_name)
-
-        if hasattr(self, 'demo_log'):
-            self.demo_log.append(f"Previewing: {theme_name}")
-
-
-    def _reset_demo_theme(self): #vers 1
-        """Reset to original theme"""
-        original = getattr(self, '_original_theme', self.app_settings.current_settings["theme"])
-        if hasattr(self, 'demo_theme_combo'):
-            self.demo_theme_combo.setCurrentText(original)
-        self._apply_demo_theme(original)
-
-
-    def _create_fonts_tab(self): #vers 2
-        """Create fonts settings tab with multiple font type controls"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel("Configure fonts for different UI elements. Changes are saved to appfactory.settings.json")
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("color: palette(mid); font-style: italic; padding: 8px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for font groups
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setFrameShape(QFrame.Shape.NoFrame)
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-
-        # Font type configurations
-        self.font_controls = {}
-
-        font_types = [
-            ("default", "Default Font", "General UI text and labels (was Font Family/Size)", "Segoe UI", 9, 8, 24),
-            ("title", "Title Font", "Window titles and main headers", "Arial", 14, 10, 32),
-            ("panel", "Panel Headers Font", "Group box titles and section headers", "Arial", 10, 8, 18),
-            ("button", "Button Font", "All button text", "Arial", 10, 8, 16),
-            ("menu", "Menu Font", "Menu bar and menu items", "Segoe UI", 9, 8, 14),
-            ("infobar", "Info Bar Font", "Status bar and info display text", "Courier New", 9, 7, 14),
-            ("table", "Table/List Font", "Data tables and list views", "Segoe UI", 9, 7, 14),
-            ("tooltip", "Tooltip Font", "Hover tooltip text", "Segoe UI", 8, 7, 12)
-        ]
-
-        for font_id, title, description, default_family, default_size, min_size, max_size in font_types:
-            group = self._create_font_control_group(
-                font_id, title, description,
-                default_family, default_size,
-                min_size, max_size
-            )
-            scroll_layout.addWidget(group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        # Action buttons row
-        actions_layout = QHBoxLayout()
-
-        reset_fonts_btn = QPushButton("Reset All Fonts to Defaults")
-        reset_fonts_btn.clicked.connect(self._reset_all_fonts)
-        actions_layout.addWidget(reset_fonts_btn)
-
-        actions_layout.addStretch()
-
-        preview_btn = QPushButton("Preview Font Changes")
-        preview_btn.clicked.connect(self._preview_font_changes)
-        actions_layout.addWidget(preview_btn)
-
-        layout.addLayout(actions_layout)
-
-        return tab
-
-    def _create_font_control_group(self, font_id, title, description,
-                                default_family, default_size,
-                                min_size, max_size): #vers 2
-        """Create a font control group for specific font type"""
-        group = QGroupBox(title)
-        group.setAutoFillBackground(True)
-        layout = QVBoxLayout(group)
-
-        # Description
-        desc_label = QLabel(description)
-        desc_label.setStyleSheet("color: palette(mid); font-style: italic; font-size: 8pt;")
-        layout.addWidget(desc_label)
-
-        # Font controls row
-        controls_layout = QHBoxLayout()
-
-        # Font family
-        controls_layout.addWidget(QLabel("Font:"))
-        font_combo = QFontComboBox()
-
-        # Load current font setting from appfactory.settings.json
-        current_family = self.app_settings.current_settings.get(
-            f'{font_id}_font_family', default_family
-        )
-        font_combo.setCurrentFont(QFont(current_family))
-        font_combo.currentFontChanged.connect(
-            lambda f, fid=font_id: self._on_font_changed(fid, 'family', f.family())
-        )
-        controls_layout.addWidget(font_combo, 1)
-
-        # Font size
-        controls_layout.addWidget(QLabel("Size:"))
-        size_spin = QSpinBox()
-        size_spin.setRange(min_size, max_size)
-        current_size = self.app_settings.current_settings.get(
-            f'{font_id}_font_size', default_size
-        )
-        size_spin.setValue(current_size)
-        size_spin.setSuffix(" pt")
-        size_spin.setFixedWidth(80)
-        size_spin.valueChanged.connect(
-            lambda v, fid=font_id: self._on_font_changed(fid, 'size', v)
-        )
-        controls_layout.addWidget(size_spin)
-
-        # Font weight
-        controls_layout.addWidget(QLabel("Weight:"))
-        weight_combo = QComboBox()
-        weight_combo.addItems(["Normal", "Bold", "Light"])
-        current_weight = self.app_settings.current_settings.get(
-            f'{font_id}_font_weight', 'Normal'
-        )
-        weight_combo.setCurrentText(current_weight)
-        weight_combo.currentTextChanged.connect(
-            lambda w, fid=font_id: self._on_font_changed(fid, 'weight', w)
-        )
-        weight_combo.setFixedWidth(100)
-        controls_layout.addWidget(weight_combo)
-
-        layout.addLayout(controls_layout)
-
-        # Store controls for later access
-        self.font_controls[font_id] = {
-            'family': font_combo,
-            'size': size_spin,
-            'weight': weight_combo,
-            'group': group,
-            'default_family': default_family,
-            'default_size': default_size
-        }
-
-        return group
-
-
-    def _on_font_changed(self, font_id, property_type, value): #vers 1
-        """Handle font property changes - updates current_settings"""
-        if property_type == 'family':
-            self.app_settings.current_settings[f'{font_id}_font_family'] = value
-        elif property_type == 'size':
-            self.app_settings.current_settings[f'{font_id}_font_size'] = value
-        elif property_type == 'weight':
-            self.app_settings.current_settings[f'{font_id}_font_weight'] = value
-
-        # Mark as modified
-        if not hasattr(self, '_fonts_modified'):
-            self._fonts_modified = True
-
-
-    def _preview_font_changes(self): #vers 1
-        """Preview font changes in dialog"""
-        try:
-            # Apply default font to see immediate changes
-            if 'default' in self.font_controls:
-                family = self.font_controls['default']['family'].currentFont().family()
-                size = self.font_controls['default']['size'].value()
-                weight = self.font_controls['default']['weight'].currentText()
-
-                font = QFont(family, size)
-                if weight == "Bold":
-                    font.setWeight(QFont.Weight.Bold)
-                elif weight == "Light":
-                    font.setWeight(QFont.Weight.Light)
-
-                self.setFont(font)
-
-            # Show preview info
-            preview_text = "Font Preview Applied!\n\n"
-            for font_id, controls in self.font_controls.items():
-                family = controls['family'].currentFont().family()
-                size = controls['size'].value()
-                weight = controls['weight'].currentText()
-                preview_text += f"{controls['group'].title()}: {family} {size}pt {weight}\n"
-
-            QMessageBox.information(
-                self,
-                "Font Preview",
-                preview_text + "\nClick 'Apply' to save changes to appfactory.settings.json"
-            )
-        except Exception as e:
-            QMessageBox.warning(self, "Preview Error", f"Could not preview fonts:\n{e}")
-
-
-    def _reset_all_fonts(self): #vers 1
-        """Reset all fonts to their default values"""
-        reply = QMessageBox.question(
-            self,
-            "Reset Fonts",
-            "Reset all fonts to their default values?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            for font_id, controls in self.font_controls.items():
-                # Reset to defaults
-                default_family = controls['default_family']
-                default_size = controls['default_size']
-
-                controls['family'].setCurrentFont(QFont(default_family))
-                controls['size'].setValue(default_size)
-                controls['weight'].setCurrentText('Normal')
-
-                # Update settings
-                self.app_settings.current_settings[f'{font_id}_font_family'] = default_family
-                self.app_settings.current_settings[f'{font_id}_font_size'] = default_size
-                self.app_settings.current_settings[f'{font_id}_font_weight'] = 'Normal'
-
-            QMessageBox.information(self, "Fonts Reset", "All fonts reset to default values")
-
-
-    def _load_font_settings(self): #vers 1
-        """Load font settings from appfactory.settings.json into controls"""
-        font_ids = ['default', 'title', 'panel', 'button', 'menu', 'infobar', 'table', 'tooltip']
-
-        for font_id in font_ids:
-            if font_id not in self.font_controls:
-                continue
-
-            controls = self.font_controls[font_id]
-
-            # Load family
-            family = self.app_settings.current_settings.get(
-                f'{font_id}_font_family',
-                controls['default_family']
-            )
-            controls['family'].setCurrentFont(QFont(family))
-
-            # Load size
-            size = self.app_settings.current_settings.get(
-                f'{font_id}_font_size',
-                controls['default_size']
-            )
-            controls['size'].setValue(size)
-
-            # Load weight
-            weight = self.app_settings.current_settings.get(
-                f'{font_id}_font_weight',
-                'Normal'
-            )
-            controls['weight'].setCurrentText(weight)
-
-    def _save_font_settings(self): #vers 1
-        """Save font settings from controls to app settings and appfactory.settings.json"""
-        for font_id, controls in self.font_controls.items():
-            family = controls['family'].currentFont().family()
-            size = controls['size'].value()
-            weight = controls['weight'].currentText()
-
-            self.app_settings.current_settings[f'{font_id}_font_family'] = family
-            self.app_settings.current_settings[f'{font_id}_font_size'] = size
-            self.app_settings.current_settings[f'{font_id}_font_weight'] = weight
-
-        # Save to appfactory.settings.json
-        self.app_settings.save_settings()
-
-
-    def _create_interface_tab(self): #vers 4
-        """Create interface settings tab - UI display options"""
-        widget = QWidget()
-        layout = QVBoxLayout(widget)
-
-        # Button Display Mode
-        button_display_group = QGroupBox("Button Display Mode")
-        button_display_group.setAutoFillBackground(True)
-        button_display_layout = QVBoxLayout(button_display_group)
-
-        self.button_display_combo = QComboBox()
-        self.button_display_combo.addItems(["Icons + Text", "Icons Only", "Text Only"])
-
-        # Load current setting
-        current_mode = self.app_settings.current_settings.get("button_display_mode", "both")
-        mode_map = {"both": 0, "icons": 1, "text": 2}
-        self.button_display_combo.setCurrentIndex(mode_map.get(current_mode, 0))
-
-        # Tab content mode
-        try:
-            tab_mode_row = QHBoxLayout()
-            tab_mode_row.addWidget(QLabel("Tab content:"))
-            self.tab_content_mode_combo = QComboBox()
-            self.tab_content_mode_combo.addItems(["Icon + Text", "Icon Only", "Text Only"])
-            tab_mode_rev = {"both": 0, "icon": 1, "text": 2}
-            _tab_mode = self.app_settings.current_settings.get("tab_content_mode", "both")
-            self.tab_content_mode_combo.setCurrentIndex(tab_mode_rev.get(_tab_mode, 0))
-            tab_mode_row.addWidget(self.tab_content_mode_combo)
-            tab_mode_row.addStretch()
-        except Exception:
-            self.tab_content_mode_combo = None
-
-        button_display_layout.addWidget(self.button_display_combo)
-
-        hint_label = QLabel("Controls how toolbar buttons are displayed")
-        hint_label.setStyleSheet("color: #888; font-style: italic;")
-        button_display_layout.addWidget(hint_label)
-
-        layout.addWidget(button_display_group)
-
-        # Window Controls
-        window_group = QGroupBox("Window Controls")
-        window_group.setAutoFillBackground(True)
-        window_layout = QVBoxLayout(window_group)
-
-        self.custom_gadgets_check = QCheckBox("Use custom window gadgets (TXD Workshop style)")
-        self.custom_gadgets_check.setChecked(
-            self.app_settings.current_settings.get("use_custom_gadgets", False)
-        )
-        window_layout.addWidget(self.custom_gadgets_check)
-
-        self.corner_resize_check = QCheckBox("Enable corner resize (all 4 corners)")
-        self.corner_resize_check.setChecked(
-            self.app_settings.current_settings.get("enable_corner_resize", True)
-        )
-        window_layout.addWidget(self.corner_resize_check)
-
-        gadget_hint = QLabel("Custom gadgets disable system title bar. Corner resize works in both modes.")
-        gadget_hint.setStyleSheet("color: #888; font-style: italic;")
-        gadget_hint.setWordWrap(True)
-        window_layout.addWidget(gadget_hint)
-
-        layout.addWidget(window_group)
-
-        # Interface Options
-        interface_group = QGroupBox("Interface Options")
-        interface_group.setAutoFillBackground(True)
-        interface_layout = QVBoxLayout(interface_group)
-
-        self.tooltips_check = QCheckBox("Show tooltips")
-        interface_layout.addWidget(self.tooltips_check)
-
-        self.menu_icons_check = QCheckBox("Show menu icons")
-        interface_layout.addWidget(self.menu_icons_check)
-
-        self.use_svg_icons_check = QCheckBox("Use SVG icons (never emojis)")
-        self.use_svg_icons_check.setChecked(
-            self.app_settings.current_settings.get("use_svg_icons", True)
-        )
-        interface_layout.addWidget(self.use_svg_icons_check)
-
-        layout.addWidget(interface_group)
-
-        # Pin Warnings
-        pin_warn_group = QGroupBox("Pinned Entry Warnings")
-        pin_warn_group.setAutoFillBackground(True)
-        pin_warn_layout = QVBoxLayout(pin_warn_group)
-
-        self.pin_warn_popup_check = QCheckBox("Show popup when a pinned entry is protected")
-        self.pin_warn_popup_check.setChecked(
-            self.app_settings.current_settings.get("pin_warn_popup", True))
-        pin_warn_layout.addWidget(self.pin_warn_popup_check)
-
-        self.pin_warn_log_check = QCheckBox("Log pin protection messages to activity log")
-        self.pin_warn_log_check.setChecked(
-            self.app_settings.current_settings.get("pin_warn_log", True))
-        pin_warn_layout.addWidget(self.pin_warn_log_check)
-
-        pin_hint = QLabel("Applies to: remove, rename, replace, move, import.")
-        pin_hint.setStyleSheet("color: #888; font-style: italic;")
-        pin_warn_layout.addWidget(pin_hint)
-
-        layout.addWidget(pin_warn_group)
-
-        # Rename Notifications
-        rename_notify_group = QGroupBox("Rename Notifications")
-        rename_notify_group.setAutoFillBackground(True)
-        rename_notify_layout = QVBoxLayout(rename_notify_group)
-
-        self.rename_notify_popup_check = QCheckBox("Show popup on successful rename")
-        self.rename_notify_popup_check.setChecked(
-            self.app_settings.current_settings.get("rename_notify_popup", True))
-        rename_notify_layout.addWidget(self.rename_notify_popup_check)
-
-        self.rename_notify_log_check = QCheckBox("Log rename to activity log")
-        self.rename_notify_log_check.setChecked(
-            self.app_settings.current_settings.get("rename_notify_log", True))
-        rename_notify_layout.addWidget(self.rename_notify_log_check)
-
-        layout.addWidget(rename_notify_group)
-        layout.addStretch()
-
-        return widget
-
-    def _create_panels_tab(self): #vers 3
-        """Panels tab — Image, Transparency, Gadgets only.
-        Fill / Gradient / Pattern colours moved to Colors tab.
-        """
-        from PyQt6.QtWidgets import QScrollArea
-
-        tab = QWidget()
-        root = QVBoxLayout(tab)
-        root.setContentsMargins(4, 4, 4, 4)
-
-        note = QLabel("Colour effects (Fill, Gradient, Pattern, Copper, Hero) "
-                      "are configured in the Colors tab.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: palette(mid); font-size: 8pt; padding: 4px;")
-        root.addWidget(note)
-
-        sub = QTabWidget()
-
-        #    Image                                                          
-        img_ctrl = QWidget()
-        il = QVBoxLayout(img_ctrl)
-        il.setSpacing(8)
-
-        img_group = QGroupBox("Panel Background Image")
-        img_group.setAutoFillBackground(True)
-        igl = QVBoxLayout(img_group)
-
-        path_lay = QHBoxLayout()
-        path_lay.addWidget(QLabel("Image:"))
-        self._panel_img_path = QLineEdit()
-        self._panel_img_path.setPlaceholderText("Path to image file…")
-        self._panel_img_path.setText(
-            self.app_settings.current_settings.get("panel_bg_image", ""))
-        path_lay.addWidget(self._panel_img_path)
-        browse_btn = QPushButton("Browse…")
-        browse_btn.clicked.connect(self._browse_panel_bg_image)
-        path_lay.addWidget(browse_btn)
-        clear_btn = QPushButton("Clear")
-        clear_btn.clicked.connect(lambda: self._panel_img_path.clear())
-        path_lay.addWidget(clear_btn)
-        igl.addLayout(path_lay)
-
-        mode_lay = QHBoxLayout()
-        mode_lay.addWidget(QLabel("Display:"))
-        self._panel_img_mode = QComboBox()
-        self._panel_img_mode.addItems([
-            "Tiled", "Stretched", "Centred", "Scaled fit", "Scaled fill"])
-        self._panel_img_mode.setCurrentIndex(
-            self.app_settings.current_settings.get("panel_bg_image_mode", 0))
-        mode_lay.addWidget(self._panel_img_mode)
-        mode_lay.addStretch()
-        igl.addLayout(mode_lay)
-
-        blend_lay = QHBoxLayout()
-        blend_lay.addWidget(QLabel("Blend opacity:"))
-        self._panel_img_opacity = QSlider(Qt.Orientation.Horizontal)
-        self._panel_img_opacity.setRange(0, 100)
-        self._panel_img_opacity.setValue(
-            self.app_settings.current_settings.get("panel_bg_image_opacity", 100))
-        self._panel_img_opacity_lbl = QLabel(f"{self._panel_img_opacity.value()}%")
-        self._panel_img_opacity.valueChanged.connect(
-            lambda v: self._panel_img_opacity_lbl.setText(f"{v}%"))
-        blend_lay.addWidget(self._panel_img_opacity)
-        blend_lay.addWidget(self._panel_img_opacity_lbl)
-        igl.addLayout(blend_lay)
-        il.addWidget(img_group)
-
-        self._img_preview = PanelPreviewWidget(self, "image")
-        self._panel_img_path.textChanged.connect(
-            lambda t: [self.app_settings.current_settings.__setitem__("panel_bg_image", t),
-                       self._img_preview.refresh()])
-        self._panel_img_mode.currentIndexChanged.connect(
-            lambda i: [self.app_settings.current_settings.__setitem__("panel_bg_image_mode", i),
-                       self._img_preview.refresh()])
-        self._panel_img_opacity.valueChanged.connect(
-            lambda v: [self.app_settings.current_settings.__setitem__("panel_bg_image_opacity", v),
-                       self._img_preview.refresh()])
-        il.addStretch()
-
-        img_w = QWidget()
-        img_hl = QHBoxLayout(img_w)
-        img_hl.setContentsMargins(0,0,0,0)
-        img_scroll = QScrollArea(); img_scroll.setWidgetResizable(True)
-        img_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        img_scroll.setWidget(img_ctrl)
-        img_hl.addWidget(img_scroll, 55)
-        img_right = QWidget(); img_rl = QVBoxLayout(img_right)
-        img_rl.setContentsMargins(0,0,0,0)
-        img_rl.addWidget(QLabel("Live Preview"))
-        img_rl.addWidget(self._img_preview, 1)
-        img_hl.addWidget(img_right, 45)
-        sub.addTab(img_w, "Image")
-
-        #    Transparency                                                   
-        trans_ctrl = QWidget()
-        tl = QVBoxLayout(trans_ctrl); tl.setSpacing(6)
-
-        for label, key, default in [
-            ("Titlebar",  "titlebar_opacity", 100),
-            ("Panels",    "panel_opacity",    100),
-            ("Buttons",   "button_opacity",   100),
-            ("Widgets",   "widget_opacity",   100),
-        ]:
-            grp = QGroupBox(f"{label} Opacity")
-            grp_l = QHBoxLayout(grp)
-            sl = QSlider(Qt.Orientation.Horizontal)
-            sl.setRange(0, 100)
-            sl.setValue(self.app_settings.current_settings.get(key, default))
-            sl.setTickPosition(QSlider.TickPosition.TicksBelow)
-            sl.setTickInterval(10)
-            lbl = QLabel(f"{sl.value()}%")
-            lbl.setFixedWidth(40)
-            sl.valueChanged.connect(lambda v, l=lbl, k=key: [
-                l.setText(f"{v}%"),
-                self.app_settings.current_settings.__setitem__(k, v)])
-            grp_l.addWidget(sl); grp_l.addWidget(lbl)
-            tl.addWidget(grp)
-            setattr(self, f"_{key}_slider", sl)
-        tl.addStretch()
-
-        self._trans_preview = PanelPreviewWidget(self, "transparency")
-        for key in ("titlebar_opacity","panel_opacity","button_opacity","widget_opacity"):
-            sl = getattr(self, f"_{key}_slider", None)
-            if sl:
-                sl.valueChanged.connect(lambda _: self._trans_preview.refresh())
-
-        trans_w = QWidget(); trans_hl = QHBoxLayout(trans_w)
-        trans_hl.setContentsMargins(0,0,0,0)
-        trans_scroll = QScrollArea(); trans_scroll.setWidgetResizable(True)
-        trans_scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        trans_scroll.setWidget(trans_ctrl)
-        trans_hl.addWidget(trans_scroll, 55)
-        trans_right = QWidget(); trans_rl = QVBoxLayout(trans_right)
-        trans_rl.setContentsMargins(0,0,0,0)
-        trans_rl.addWidget(QLabel("Panel over checkerboard"))
-        trans_rl.addWidget(self._trans_preview, 1)
-        trans_hl.addWidget(trans_right, 45)
-        sub.addTab(trans_w, "Transparency")
-
-        #    Gadgets                                                        
-        gadgets_inner = self._create_advanced_gadgets_tab()
-        sub.addTab(gadgets_inner, "Gadgets")
-
-        root.addWidget(sub)
-        return tab
-
-    def _refresh_panel_previews(self): #vers 1
-        """Refresh all PanelPreviewWidget instances in the dialog."""
-        for attr in ("_fill_preview", "_hero_preview", "_grad_preview",
-                     "_pat_preview", "_copper_preview", "_img_preview",
-                     "_trans_preview"):
-            pw = getattr(self, attr, None)
-            if pw:
-                pw.refresh()
-
-    def _show_effect_preview_popup(self, mode: str): #vers 1
-        """Show a larger popup preview of the given panel effect mode."""
-        from PyQt6.QtWidgets import QDialog, QVBoxLayout, QLabel as _QL
-        d = QDialog(self)
-        d.setWindowTitle(f"Preview — {mode.title()}")
-        d.resize(400, 200)
-        lay = QVBoxLayout(d)
-        pw = PanelPreviewWidget(self, mode)
-        pw.setMinimumHeight(160)
-        lay.addWidget(pw)
-        note = _QL("Close window to dismiss")
-        note.setStyleSheet("color: palette(placeholderText); font-size: 8pt;")
-        lay.addWidget(note)
-        d.exec()
-
-    def _pick_panel_colour(self, key: str, btn: "QPushButton"): #vers 2
-        """Open colour dialog, store result, refresh all panel previews."""
-        from PyQt6.QtWidgets import QColorDialog
-        from PyQt6.QtGui import QColor
-        current = self.app_settings.current_settings.get(key, "#1a1a2e")
-        colour = QColorDialog.getColor(QColor(current), self, f"Pick colour — {key}")
-        if colour.isValid():
-            hex_val = colour.name()
-            self.app_settings.current_settings[key] = hex_val
-            btn.setStyleSheet(f"background:{hex_val};")
-            # Refresh all panel previews
-            for attr in ("_fill_preview", "_hero_preview", "_grad_preview",
-                         "_pat_preview", "_copper_preview", "_img_preview",
-                         "_trans_preview"):
-                pw = getattr(self, attr, None)
-                if pw:
-                    pw.refresh()
-
-    def _browse_panel_bg_image(self): #vers 1
-        """Browse for panel background image."""
-        from PyQt6.QtWidgets import QFileDialog
-        path, _ = QFileDialog.getOpenFileName(
-            self, "Select Background Image", "",
-            "Images (*.png *.jpg *.jpeg *.bmp *.webp *.gif)")
-        if path:
-            self._panel_img_path.setText(path)
-            self.app_settings.current_settings["panel_bg_image"] = path
-
-    def _create_ui_management_tab_v2(self): #vers 2
-        """UI Management tab — existing components + Progress Bar styles."""
-        from PyQt6.QtWidgets import QScrollArea
-
-        tab = QWidget()
-        root = QVBoxLayout(tab)
-
-        sub = QTabWidget()
-
-        #   Existing UI Management content in a scroll
-        orig = self._create_ui_management_tab()
-        sub.addTab(orig, "Components")
-
-        #   Progress Bar styles
-        pb_tab = QWidget()
-        pl = QVBoxLayout(pb_tab)
-
-        style_group = QGroupBox("Progress Bar Style")
-        style_group.setAutoFillBackground(True)
-        sgl = QVBoxLayout(style_group)
-
-        PB_STYLES = [
-            ("system",      "System default"),
-            ("flat",        "Flat — solid colour fill"),
-            ("gradient_h",  "Gradient — Left → Right"),
-            ("gradient_v",  "Gradient — Top → Bottom"),
-            ("banded",      "Banded — pulsing highlight bands"),
-            ("amiga",       "Amiga — chunky block segments"),
-            ("glow",        "Glow — centre-bright fill"),
-            ("striped",     "Striped — diagonal stripes"),
-        ]
-
-        current_pb = self.app_settings.current_settings.get("progressbar_style", "system")
-        self._pb_style_radios = {}
-        pb_grid = QGridLayout()
-        for i, (key, label) in enumerate(PB_STYLES):
-            rb = QRadioButton(label)
-            rb.setChecked(key == current_pb)
-            rb.toggled.connect(
-                lambda checked, k=key:
-                self.app_settings.current_settings.__setitem__("progressbar_style", k)
-                if checked else None)
-            self._pb_style_radios[key] = rb
-            pb_grid.addWidget(rb, i // 2, i % 2)
-        sgl.addLayout(pb_grid)
-        pl.addWidget(style_group)
-
-        colour_group = QGroupBox("Progress Bar Colours")
-        colour_group.setAutoFillBackground(True)
-        cgl = QGridLayout(colour_group)
-
-        for row, (label, key, default) in enumerate([
-            ("Fill colour:",       "progressbar_fill",       "#4a7a9b"),
-            ("Background colour:", "progressbar_bg",         "#1a1a2e"),
-            ("Text colour:",       "progressbar_text",       "#ffffff"),
-            ("Stripe colour:",     "progressbar_stripe",     "#5a9abf"),
-        ]):
-            cgl.addWidget(QLabel(label), row, 0)
-            btn = QPushButton()
-            btn.setFixedHeight(22)
-            val = self.app_settings.current_settings.get(key, default)
-            btn.setStyleSheet(f"background:{val};")
-            btn.clicked.connect(lambda _, k=key, b=btn: self._pick_panel_colour(k, b))
-            cgl.addWidget(btn, row, 1)
-
-        pl.addWidget(colour_group)
-
-        height_group = QGroupBox("Height")
-        height_group.setAutoFillBackground(True)
-        hgl = QHBoxLayout(height_group)
-        self._pb_height_slider = QSlider(Qt.Orientation.Horizontal)
-        self._pb_height_slider.setRange(8, 32)
-        self._pb_height_slider.setValue(
-            self.app_settings.current_settings.get("progressbar_height", 18))
-        self._pb_height_lbl = QLabel(f"{self._pb_height_slider.value()}px")
-        self._pb_height_slider.valueChanged.connect(
-            lambda v: self._pb_height_lbl.setText(f"{v}px"))
-        hgl.addWidget(self._pb_height_slider)
-        hgl.addWidget(self._pb_height_lbl)
-        pl.addWidget(height_group)
-        pl.addStretch()
-
-        sub.addTab(pb_tab, "Progress Bars")
-
-        root.addWidget(sub)
-        return tab
-
-    def _create_localisation_tab(self): #vers 1
-        """Localisation tab — locale detection, language, date/number formats."""
-        import locale as _locale
-        from PyQt6.QtWidgets import QScrollArea
-
-        tab = QWidget()
-        root = QVBoxLayout(tab)
-        root.setSpacing(8)
-
-        #   Auto-detect
-        detect_group = QGroupBox("System Locale Detection")
-        detect_group.setAutoFillBackground(True)
-        dgl = QVBoxLayout(detect_group)
-
-        self._locale_auto_cb = QCheckBox("Auto-detect locale from system on startup")
-        self._locale_auto_cb.setChecked(
-            self.app_settings.current_settings.get("locale_auto_detect", True))
-        dgl.addWidget(self._locale_auto_cb)
-
-        try:
-            import sys as _sys
-            if _sys.version_info >= (3, 15):
-                sys_locale = _locale.getlocale()[0] or "Unknown"
-            else:
-                import warnings
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore", DeprecationWarning)
-                    sys_locale = _locale.getdefaultlocale()[0] or "Unknown"
-        except Exception:
-            sys_locale = "Unknown"
-        dgl.addWidget(QLabel(f"Detected system locale:  <b>{sys_locale}</b>"))
-        root.addWidget(detect_group)
-
-        #   Language
-        lang_group = QGroupBox("Language")
-        lang_group.setAutoFillBackground(True)
-        lgl = QGridLayout(lang_group)
-
-        LANGUAGES = [
-            ("en_GB", "English (UK)"),
-            ("en_US", "English (US)"),
-            ("de_DE", "Deutsch"),
-            ("fr_FR", "Français"),
-            ("es_ES", "Español"),
-            ("it_IT", "Italiano"),
-            ("pt_PT", "Português"),
-            ("nl_NL", "Nederlands"),
-            ("pl_PL", "Polski"),
-            ("ru_RU", "Русский"),
-            ("ja_JP", "日本語"),
-            ("zh_CN", "中文 (简体)"),
-        ]
-
-        lgl.addWidget(QLabel("Application language:"), 0, 0)
-        self._lang_combo = QComboBox()
-        for code, name in LANGUAGES:
-            self._lang_combo.addItem(name, code)
-        current_lang = self.app_settings.current_settings.get("language", "en_GB")
-        for i, (code, _) in enumerate(LANGUAGES):
-            if code == current_lang:
-                self._lang_combo.setCurrentIndex(i)
-                break
-        lgl.addWidget(self._lang_combo, 0, 1)
-
-        note = QLabel("Note: Language change takes effect on next launch. "
-                      "Translations are community-contributed — coverage varies.")
-        note.setWordWrap(True)
-        note.setStyleSheet("color: palette(mid); font-size: 8pt;")
-        lgl.addWidget(note, 1, 0, 1, 2)
-        root.addWidget(lang_group)
-
-        #   Date & Number formats
-        fmt_group = QGroupBox("Date & Number Formats")
-        fmt_group.setAutoFillBackground(True)
-        fgl = QGridLayout(fmt_group)
-
-        fgl.addWidget(QLabel("Date format:"), 0, 0)
-        self._date_fmt_combo = QComboBox()
-        self._date_fmt_combo.addItems([
-            "DD/MM/YYYY  (UK/EU)",
-            "MM/DD/YYYY  (US)",
-            "YYYY-MM-DD  (ISO 8601)",
-            "DD.MM.YYYY  (DE/RU)",
-        ])
-        self._date_fmt_combo.setCurrentIndex(
-            self.app_settings.current_settings.get("date_format_idx", 0))
-        fgl.addWidget(self._date_fmt_combo, 0, 1)
-
-        fgl.addWidget(QLabel("Number format:"), 1, 0)
-        self._num_fmt_combo = QComboBox()
-        self._num_fmt_combo.addItems([
-            "1,234.56  (UK/US — comma thousands, dot decimal)",
-            "1.234,56  (EU — dot thousands, comma decimal)",
-            "1 234,56  (FR/RU — space thousands, comma decimal)",
-            "1234.56   (No separator)",
-        ])
-        self._num_fmt_combo.setCurrentIndex(
-            self.app_settings.current_settings.get("number_format_idx", 0))
-        fgl.addWidget(self._num_fmt_combo, 1, 1)
-        root.addWidget(fmt_group)
-
-        #   Per-app overrides
-        override_group = QGroupBox("Per-Workshop Language Override")
-        override_group.setAutoFillBackground(True)
-        ogl = QVBoxLayout(override_group)
-        ogl.addWidget(QLabel(
-            "Future: each workshop can use a different language file.\n"
-            "Leave blank to inherit the application language above."))
-
-        WORKSHOPS = ["IMG Factory", "TXD Workshop", "COL Workshop",
-                     "Model Workshop", "DP5 Workshop", "Radar Workshop"]
-        self._workshop_lang_combos = {}
-        for ws in WORKSHOPS:
-            row_lay = QHBoxLayout()
-            row_lay.addWidget(QLabel(f"{ws}:"))
-            cb = QComboBox()
-            cb.addItem("— Inherit —", "")
-            for code, name in LANGUAGES:
-                cb.addItem(name, code)
-            self._workshop_lang_combos[ws] = cb
-            row_lay.addWidget(cb)
-            ogl.addLayout(row_lay)
-        root.addWidget(override_group)
-
-        root.addStretch()
-        return tab
-
-    def _create_background_tab(self): #vers 1
-        """Create background settings tab - Image backgrounds for panels, buttons, etc."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>Background Images:</b><br>"
-            "Set background images for various UI elements with positioning options."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # Panel Background
-        panel_group = QGroupBox("Panel Background")
-        panel_group.setAutoFillBackground(True)
-        panel_layout = QVBoxLayout(panel_group)
-
-        # Panel Background Image
-        panel_bg_layout = QHBoxLayout()
-        panel_bg_layout.addWidget(QLabel("Image Path:"))
-        self.panel_bg_path = QLineEdit()
-        self.panel_bg_path.setPlaceholderText("Path to background image")
-        panel_bg_layout.addWidget(self.panel_bg_path)
-
-        browse_panel_btn = QPushButton("Browse")
-        browse_panel_btn.clicked.connect(lambda: self._browse_background_image("panel"))
-        panel_bg_layout.addWidget(browse_panel_btn)
-
-        clear_panel_btn = QPushButton("Clear")
-        clear_panel_btn.clicked.connect(lambda: self._clear_background_image("panel"))
-        panel_bg_layout.addWidget(clear_panel_btn)
-
-        panel_layout.addLayout(panel_bg_layout)
-
-        # Panel Background Mode
-        panel_mode_layout = QHBoxLayout()
-        panel_mode_layout.addWidget(QLabel("Display Mode:"))
-        self.panel_bg_mode = QComboBox()
-        self.panel_bg_mode.addItems(["Tiled", "Stretched", "Shaded"])
-        panel_mode_layout.addWidget(self.panel_bg_mode)
-        panel_mode_layout.addStretch()
-        panel_layout.addLayout(panel_mode_layout)
-
-        scroll_layout.addWidget(panel_group)
-
-        # Primary Background
-        primary_group = QGroupBox("Primary Background")
-        primary_group.setAutoFillBackground(True)
-        primary_layout = QVBoxLayout(primary_group)
-
-        # Primary Background Image
-        primary_bg_layout = QHBoxLayout()
-        primary_bg_layout.addWidget(QLabel("Image Path:"))
-        self.primary_bg_path = QLineEdit()
-        self.primary_bg_path.setPlaceholderText("Path to primary background image")
-        primary_bg_layout.addWidget(self.primary_bg_path)
-
-        browse_primary_btn = QPushButton("Browse")
-        browse_primary_btn.clicked.connect(lambda: self._browse_background_image("primary"))
-        primary_bg_layout.addWidget(browse_primary_btn)
-
-        clear_primary_btn = QPushButton("Clear")
-        clear_primary_btn.clicked.connect(lambda: self._clear_background_image("primary"))
-        primary_bg_layout.addWidget(clear_primary_btn)
-
-        primary_layout.addLayout(primary_bg_layout)
-
-        # Primary Background Mode
-        primary_mode_layout = QHBoxLayout()
-        primary_mode_layout.addWidget(QLabel("Display Mode:"))
-        self.primary_bg_mode = QComboBox()
-        self.primary_bg_mode.addItems(["Tiled", "Stretched", "Shaded"])
-        primary_mode_layout.addWidget(self.primary_bg_mode)
-        primary_mode_layout.addStretch()
-        primary_layout.addLayout(primary_mode_layout)
-
-        scroll_layout.addWidget(primary_group)
-
-        # Secondary Background
-        secondary_group = QGroupBox("Secondary Background")
-        secondary_group.setAutoFillBackground(True)
-        secondary_layout = QVBoxLayout(secondary_group)
-
-        # Secondary Background Image
-        secondary_bg_layout = QHBoxLayout()
-        secondary_bg_layout.addWidget(QLabel("Image Path:"))
-        self.secondary_bg_path = QLineEdit()
-        self.secondary_bg_path.setPlaceholderText("Path to secondary background image")
-        secondary_bg_layout.addWidget(self.secondary_bg_path)
-
-        browse_secondary_btn = QPushButton("Browse")
-        browse_secondary_btn.clicked.connect(lambda: self._browse_background_image("secondary"))
-        secondary_bg_layout.addWidget(browse_secondary_btn)
-
-        clear_secondary_btn = QPushButton("Clear")
-        clear_secondary_btn.clicked.connect(lambda: self._clear_background_image("secondary"))
-        secondary_bg_layout.addWidget(clear_secondary_btn)
-
-        secondary_layout.addLayout(secondary_bg_layout)
-
-        # Secondary Background Mode
-        secondary_mode_layout = QHBoxLayout()
-        secondary_mode_layout.addWidget(QLabel("Display Mode:"))
-        self.secondary_bg_mode = QComboBox()
-        self.secondary_bg_mode.addItems(["Tiled", "Stretched", "Shaded"])
-        secondary_mode_layout.addWidget(self.secondary_bg_mode)
-        secondary_mode_layout.addStretch()
-        secondary_layout.addLayout(secondary_mode_layout)
-
-        scroll_layout.addWidget(secondary_group)
-
-        # Button Background
-        button_group = QGroupBox("Button Background")
-        button_group.setAutoFillBackground(True)
-        button_layout = QVBoxLayout(button_group)
-
-        # Button Background Image
-        button_bg_layout = QHBoxLayout()
-        button_bg_layout.addWidget(QLabel("Image Path:"))
-        self.button_bg_path = QLineEdit()
-        self.button_bg_path.setPlaceholderText("Path to button background image")
-        button_bg_layout.addWidget(self.button_bg_path)
-
-        browse_button_btn = QPushButton("Browse")
-        browse_button_btn.clicked.connect(lambda: self._browse_background_image("button"))
-        button_bg_layout.addWidget(browse_button_btn)
-
-        clear_button_btn = QPushButton("Clear")
-        clear_button_btn.clicked.connect(lambda: self._clear_background_image("button"))
-        button_bg_layout.addWidget(clear_button_btn)
-
-        button_layout.addLayout(button_bg_layout)
-
-        # Button Background Mode
-        button_mode_layout = QHBoxLayout()
-        button_mode_layout.addWidget(QLabel("Display Mode:"))
-        self.button_bg_mode = QComboBox()
-        self.button_bg_mode.addItems(["Tiled", "Stretched", "Shaded"])
-        button_mode_layout.addWidget(self.button_bg_mode)
-        button_mode_layout.addStretch()
-        button_layout.addLayout(button_mode_layout)
-
-        scroll_layout.addWidget(button_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        return tab
-
-    def _create_transparency_tab(self): #vers 1
-        """Create transparency settings tab - Opacity controls for UI elements."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>Transparency Settings:</b><br>"
-            "Configure opacity levels for various UI elements (0.0 = fully transparent, 1.0 = fully opaque)."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # Titlebar Transparency
-        titlebar_group = QGroupBox("Titlebar Transparency")
-        titlebar_group.setAutoFillBackground(True)
-        titlebar_layout = QVBoxLayout(titlebar_group)
-
-        # Titlebar Opacity
-        titlebar_opacity_layout = QHBoxLayout()
-        titlebar_opacity_layout.addWidget(QLabel("Opacity:"))
-        self.titlebar_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.titlebar_opacity_slider.setRange(0, 100)
-        self.titlebar_opacity_slider.setValue(100)  # Fully opaque by default
-        self.titlebar_opacity_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.titlebar_opacity_slider.setTickInterval(10)
-        titlebar_opacity_layout.addWidget(self.titlebar_opacity_slider)
-        self.titlebar_opacity_label = QLabel("1.0")
-        self.titlebar_opacity_label.setFixedWidth(40)
-        titlebar_opacity_layout.addWidget(self.titlebar_opacity_label)
-        titlebar_layout.addLayout(titlebar_opacity_layout)
-
-        self.titlebar_opacity_slider.valueChanged.connect(
-            lambda v: self.titlebar_opacity_label.setText(f"{v/100:.1f}")
-        )
-
-        scroll_layout.addWidget(titlebar_group)
-
-        # Panel Transparency
-        panel_group = QGroupBox("Panel Transparency")
-        panel_group.setAutoFillBackground(True)
-        panel_layout = QVBoxLayout(panel_group)
-
-        # Panel Opacity
-        panel_opacity_layout = QHBoxLayout()
-        panel_opacity_layout.addWidget(QLabel("Opacity:"))
-        self.panel_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.panel_opacity_slider.setRange(0, 100)
-        self.panel_opacity_slider.setValue(100)  # Fully opaque by default
-        self.panel_opacity_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.panel_opacity_slider.setTickInterval(10)
-        panel_opacity_layout.addWidget(self.panel_opacity_slider)
-        self.panel_opacity_label = QLabel("1.0")
-        self.panel_opacity_label.setFixedWidth(40)
-        panel_opacity_layout.addWidget(self.panel_opacity_label)
-        panel_layout.addLayout(panel_opacity_layout)
-
-        self.panel_opacity_slider.valueChanged.connect(
-            lambda v: self.panel_opacity_label.setText(f"{v/100:.1f}")
-        )
-
-        scroll_layout.addWidget(panel_group)
-
-        # Button Transparency
-        button_group = QGroupBox("Button Transparency")
-        button_group.setAutoFillBackground(True)
-        button_layout = QVBoxLayout(button_group)
-
-        # Button Opacity
-        button_opacity_layout = QHBoxLayout()
-        button_opacity_layout.addWidget(QLabel("Opacity:"))
-        self.button_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.button_opacity_slider.setRange(0, 100)
-        self.button_opacity_slider.setValue(100)  # Fully opaque by default
-        self.button_opacity_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.button_opacity_slider.setTickInterval(10)
-        button_opacity_layout.addWidget(self.button_opacity_slider)
-        self.button_opacity_label = QLabel("1.0")
-        self.button_opacity_label.setFixedWidth(40)
-        button_opacity_layout.addWidget(self.button_opacity_label)
-        button_layout.addLayout(button_opacity_layout)
-
-        self.button_opacity_slider.valueChanged.connect(
-            lambda v: self.button_opacity_label.setText(f"{v/100:.1f}")
-        )
-
-        scroll_layout.addWidget(button_group)
-
-        # Widget Transparency
-        widget_group = QGroupBox("Widget Transparency")
-        widget_group.setAutoFillBackground(True)
-        widget_layout = QVBoxLayout(widget_group)
-
-        # Widget Opacity
-        widget_opacity_layout = QHBoxLayout()
-        widget_opacity_layout.addWidget(QLabel("Opacity:"))
-        self.widget_opacity_slider = QSlider(Qt.Orientation.Horizontal)
-        self.widget_opacity_slider.setRange(0, 100)
-        self.widget_opacity_slider.setValue(100)  # Fully opaque by default
-        self.widget_opacity_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.widget_opacity_slider.setTickInterval(10)
-        widget_opacity_layout.addWidget(self.widget_opacity_slider)
-        self.widget_opacity_label = QLabel("1.0")
-        self.widget_opacity_label.setFixedWidth(40)
-        widget_opacity_layout.addWidget(self.widget_opacity_label)
-        widget_layout.addLayout(widget_opacity_layout)
-
-        self.widget_opacity_slider.valueChanged.connect(
-            lambda v: self.widget_opacity_label.setText(f"{v/100:.1f}")
-        )
-
-        scroll_layout.addWidget(widget_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        return tab
-
-    def _create_shadows_tab(self): #vers 1
-        """Create shadow effects settings tab - Depth and shadow controls for UI elements."""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>Shadow Effects:</b><br>"
-            "Configure shadow depth and appearance for buttons, panels, and other UI elements."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # Button Shadow Settings
-        button_shadow_group = QGroupBox("Button Shadows")
-        button_shadow_group.setAutoFillBackground(True)
-        button_shadow_layout = QVBoxLayout(button_shadow_group)
-
-        # Shadow Depth
-        shadow_depth_layout = QHBoxLayout()
-        shadow_depth_layout.addWidget(QLabel("Shadow Depth:"))
-        self.button_shadow_depth = QSlider(Qt.Orientation.Horizontal)
-        self.button_shadow_depth.setRange(0, 20)
-        self.button_shadow_depth.setValue(3)
-        self.button_shadow_depth.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.button_shadow_depth.setTickInterval(5)
-        shadow_depth_layout.addWidget(self.button_shadow_depth)
-        self.button_shadow_depth_label = QLabel("3px")
-        self.button_shadow_depth_label.setFixedWidth(40)
-        shadow_depth_layout.addWidget(self.button_shadow_depth_label)
-        button_shadow_layout.addLayout(shadow_depth_layout)
-
-        self.button_shadow_depth.valueChanged.connect(
-            lambda v: self.button_shadow_depth_label.setText(f"{v}px")
-        )
-
-        # Shadow Blur
-        shadow_blur_layout = QHBoxLayout()
-        shadow_blur_layout.addWidget(QLabel("Shadow Blur:"))
-        self.button_shadow_blur = QSlider(Qt.Orientation.Horizontal)
-        self.button_shadow_blur.setRange(0, 20)
-        self.button_shadow_blur.setValue(5)
-        self.button_shadow_blur.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.button_shadow_blur.setTickInterval(5)
-        shadow_blur_layout.addWidget(self.button_shadow_blur)
-        self.button_shadow_blur_label = QLabel("5px")
-        self.button_shadow_blur_label.setFixedWidth(40)
-        shadow_blur_layout.addWidget(self.button_shadow_blur_label)
-        button_shadow_layout.addLayout(shadow_blur_layout)
-
-        self.button_shadow_blur.valueChanged.connect(
-            lambda v: self.button_shadow_blur_label.setText(f"{v}px")
-        )
-
-        # Shadow Opacity
-        shadow_opacity_layout = QHBoxLayout()
-        shadow_opacity_layout.addWidget(QLabel("Shadow Opacity:"))
-        self.button_shadow_opacity = QSlider(Qt.Orientation.Horizontal)
-        self.button_shadow_opacity.setRange(0, 100)
-        self.button_shadow_opacity.setValue(30)
-        self.button_shadow_opacity.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.button_shadow_opacity.setTickInterval(25)
-        shadow_opacity_layout.addWidget(self.button_shadow_opacity)
-        self.button_shadow_opacity_label = QLabel("30%")
-        self.button_shadow_opacity_label.setFixedWidth(40)
-        shadow_opacity_layout.addWidget(self.button_shadow_opacity_label)
-        button_shadow_layout.addLayout(shadow_opacity_layout)
-
-        self.button_shadow_opacity.valueChanged.connect(
-            lambda v: self.button_shadow_opacity_label.setText(f"{v}%")
-        )
-
-        scroll_layout.addWidget(button_shadow_group)
-
-        # Panel Shadow Settings
-        panel_shadow_group = QGroupBox("Panel Shadows")
-        panel_shadow_group.setAutoFillBackground(True)
-        panel_shadow_layout = QVBoxLayout(panel_shadow_group)
-
-        # Shadow Depth
-        panel_shadow_depth_layout = QHBoxLayout()
-        panel_shadow_depth_layout.addWidget(QLabel("Shadow Depth:"))
-        self.panel_shadow_depth = QSlider(Qt.Orientation.Horizontal)
-        self.panel_shadow_depth.setRange(0, 20)
-        self.panel_shadow_depth.setValue(5)
-        self.panel_shadow_depth.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.panel_shadow_depth.setTickInterval(5)
-        panel_shadow_depth_layout.addWidget(self.panel_shadow_depth)
-        self.panel_shadow_depth_label = QLabel("5px")
-        self.panel_shadow_depth_label.setFixedWidth(40)
-        panel_shadow_depth_layout.addWidget(self.panel_shadow_depth_label)
-        panel_shadow_layout.addLayout(panel_shadow_depth_layout)
-
-        self.panel_shadow_depth.valueChanged.connect(
-            lambda v: self.panel_shadow_depth_label.setText(f"{v}px")
-        )
-
-        # Shadow Blur
-        panel_shadow_blur_layout = QHBoxLayout()
-        panel_shadow_blur_layout.addWidget(QLabel("Shadow Blur:"))
-        self.panel_shadow_blur = QSlider(Qt.Orientation.Horizontal)
-        self.panel_shadow_blur.setRange(0, 20)
-        self.panel_shadow_blur.setValue(8)
-        self.panel_shadow_blur.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.panel_shadow_blur.setTickInterval(5)
-        panel_shadow_blur_layout.addWidget(self.panel_shadow_blur)
-        self.panel_shadow_blur_label = QLabel("8px")
-        self.panel_shadow_blur_label.setFixedWidth(40)
-        panel_shadow_blur_layout.addWidget(self.panel_shadow_blur_label)
-        panel_shadow_layout.addLayout(panel_shadow_blur_layout)
-
-        self.panel_shadow_blur.valueChanged.connect(
-            lambda v: self.panel_shadow_blur_label.setText(f"{v}px")
-        )
-
-        # Shadow Opacity
-        panel_shadow_opacity_layout = QHBoxLayout()
-        panel_shadow_opacity_layout.addWidget(QLabel("Shadow Opacity:"))
-        self.panel_shadow_opacity = QSlider(Qt.Orientation.Horizontal)
-        self.panel_shadow_opacity.setRange(0, 100)
-        self.panel_shadow_opacity.setValue(25)
-        self.panel_shadow_opacity.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.panel_shadow_opacity.setTickInterval(25)
-        panel_shadow_opacity_layout.addWidget(self.panel_shadow_opacity)
-        self.panel_shadow_opacity_label = QLabel("25%")
-        self.panel_shadow_opacity_label.setFixedWidth(40)
-        panel_shadow_opacity_layout.addWidget(self.panel_shadow_opacity_label)
-        panel_shadow_layout.addLayout(panel_shadow_opacity_layout)
-
-        self.panel_shadow_opacity.valueChanged.connect(
-            lambda v: self.panel_shadow_opacity_label.setText(f"{v}%")
-        )
-
-        scroll_layout.addWidget(panel_shadow_group)
-
-        # General Shadow Settings
-        general_shadow_group = QGroupBox("General Shadow Settings")
-        general_shadow_group.setAutoFillBackground(True)
-        general_shadow_layout = QVBoxLayout(general_shadow_group)
-
-        # Enable Shadows
-        self.enable_shadows_check = QCheckBox("Enable shadows for all UI elements")
-        self.enable_shadows_check.setChecked(True)
-        general_shadow_layout.addWidget(self.enable_shadows_check)
-
-        # Shadow Color
-        shadow_color_layout = QHBoxLayout()
-        shadow_color_layout.addWidget(QLabel("Shadow Color:"))
-        self.shadow_color_button = QPushButton("Select Color")
-        self.shadow_color_button.clicked.connect(self._select_shadow_color)
-        shadow_color_layout.addWidget(self.shadow_color_button)
-        shadow_color_layout.addStretch()
-        general_shadow_layout.addLayout(shadow_color_layout)
-
-        scroll_layout.addWidget(general_shadow_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        return tab
-
-    def _create_advanced_gadgets_tab(self): #vers 1
-        """Create advanced gadgets support tab - String, Gauge, Scale, Colorfield, List, Numeric, Knob, Levelmeter, Slider, Radio, Cycle, Palette, Popstring"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>Advanced Gadgets:</b><br>"
-            "Configure Amiga MUI style gadgets with proper styling."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # String Gadgets
-        string_group = QGroupBox("String Gadgets")
-        string_group.setAutoFillBackground(True)
-        string_layout = QVBoxLayout(string_group)
-
-        # String Background Color
-        string_bg_layout = QHBoxLayout()
-        string_bg_layout.addWidget(QLabel("Background Color:"))
-        self.string_bg_color = QPushButton("Select Color")
-        self.string_bg_color.clicked.connect(lambda: self._select_color_for_gadget("string_bg"))
-        string_bg_layout.addWidget(self.string_bg_color)
-        string_bg_layout.addStretch()
-        string_layout.addLayout(string_bg_layout)
-
-        # String Text Color
-        string_text_layout = QHBoxLayout()
-        string_text_layout.addWidget(QLabel("Text Color:"))
-        self.string_text_color = QPushButton("Select Color")
-        self.string_text_color.clicked.connect(lambda: self._select_color_for_gadget("string_text"))
-        string_text_layout.addWidget(self.string_text_color)
-        string_text_layout.addStretch()
-        string_layout.addLayout(string_text_layout)
-
-        # String Border Color
-        string_border_layout = QHBoxLayout()
-        string_border_layout.addWidget(QLabel("Border Color:"))
-        self.string_border_color = QPushButton("Select Color")
-        self.string_border_color.clicked.connect(lambda: self._select_color_for_gadget("string_border"))
-        string_border_layout.addWidget(self.string_border_color)
-        string_border_layout.addStretch()
-        string_layout.addLayout(string_border_layout)
-
-        scroll_layout.addWidget(string_group)
-
-        # Gauge Gadgets
-        gauge_group = QGroupBox("Gauge Gadgets")
-        gauge_group.setAutoFillBackground(True)
-        gauge_layout = QVBoxLayout(gauge_group)
-
-        # Gauge Background Color
-        gauge_bg_layout = QHBoxLayout()
-        gauge_bg_layout.addWidget(QLabel("Background Color:"))
-        self.gauge_bg_color = QPushButton("Select Color")
-        self.gauge_bg_color.clicked.connect(lambda: self._select_color_for_gadget("gauge_bg"))
-        gauge_bg_layout.addWidget(self.gauge_bg_color)
-        gauge_bg_layout.addStretch()
-        gauge_layout.addLayout(gauge_bg_layout)
-
-        # Gauge Fill Color
-        gauge_fill_layout = QHBoxLayout()
-        gauge_fill_layout.addWidget(QLabel("Fill Color:"))
-        self.gauge_fill_color = QPushButton("Select Color")
-        self.gauge_fill_color.clicked.connect(lambda: self._select_color_for_gadget("gauge_fill"))
-        gauge_fill_layout.addWidget(self.gauge_fill_color)
-        gauge_fill_layout.addStretch()
-        gauge_layout.addLayout(gauge_fill_layout)
-
-        # Gauge Border Color
-        gauge_border_layout = QHBoxLayout()
-        gauge_border_layout.addWidget(QLabel("Border Color:"))
-        self.gauge_border_color = QPushButton("Select Color")
-        self.gauge_border_color.clicked.connect(lambda: self._select_color_for_gadget("gauge_border"))
-        gauge_border_layout.addWidget(self.gauge_border_color)
-        gauge_border_layout.addStretch()
-        gauge_layout.addLayout(gauge_border_layout)
-
-        scroll_layout.addWidget(gauge_group)
-
-        # Scale Gadgets
-        scale_group = QGroupBox("Scale Gadgets")
-        scale_group.setAutoFillBackground(True)
-        scale_layout = QVBoxLayout(scale_group)
-
-        # Scale Background Color
-        scale_bg_layout = QHBoxLayout()
-        scale_bg_layout.addWidget(QLabel("Background Color:"))
-        self.scale_bg_color = QPushButton("Select Color")
-        self.scale_bg_color.clicked.connect(lambda: self._select_color_for_gadget("scale_bg"))
-        scale_bg_layout.addWidget(self.scale_bg_color)
-        scale_bg_layout.addStretch()
-        scale_layout.addLayout(scale_bg_layout)
-
-        # Scale Handle Color
-        scale_handle_layout = QHBoxLayout()
-        scale_handle_layout.addWidget(QLabel("Handle Color:"))
-        self.scale_handle_color = QPushButton("Select Color")
-        self.scale_handle_color.clicked.connect(lambda: self._select_color_for_gadget("scale_handle"))
-        scale_handle_layout.addWidget(self.scale_handle_color)
-        scale_handle_layout.addStretch()
-        scale_layout.addLayout(scale_handle_layout)
-
-        scroll_layout.addWidget(scale_group)
-
-        # Colorfield Gadgets
-        colorfield_group = QGroupBox("Colorfield Gadgets")
-        colorfield_group.setAutoFillBackground(True)
-        colorfield_layout = QVBoxLayout(colorfield_group)
-
-        # Colorfield Background Color
-        colorfield_bg_layout = QHBoxLayout()
-        colorfield_bg_layout.addWidget(QLabel("Background Color:"))
-        self.colorfield_bg_color = QPushButton("Select Color")
-        self.colorfield_bg_color.clicked.connect(lambda: self._select_color_for_gadget("colorfield_bg"))
-        colorfield_bg_layout.addWidget(self.colorfield_bg_color)
-        colorfield_bg_layout.addStretch()
-        colorfield_layout.addLayout(colorfield_bg_layout)
-
-        # Colorfield Border Color
-        colorfield_border_layout = QHBoxLayout()
-        colorfield_border_layout.addWidget(QLabel("Border Color:"))
-        self.colorfield_border_color = QPushButton("Select Color")
-        self.colorfield_border_color.clicked.connect(lambda: self._select_color_for_gadget("colorfield_border"))
-        colorfield_border_layout.addWidget(self.colorfield_border_color)
-        colorfield_border_layout.addStretch()
-        colorfield_layout.addLayout(colorfield_border_layout)
-
-        scroll_layout.addWidget(colorfield_group)
-
-        # List Gadgets
-        list_group = QGroupBox("List Gadgets")
-        list_group.setAutoFillBackground(True)
-        list_layout = QVBoxLayout(list_group)
-
-        # List Background Color
-        list_bg_layout = QHBoxLayout()
-        list_bg_layout.addWidget(QLabel("Background Color:"))
-        self.list_bg_color = QPushButton("Select Color")
-        self.list_bg_color.clicked.connect(lambda: self._select_color_for_gadget("list_bg"))
-        list_bg_layout.addWidget(self.list_bg_color)
-        list_bg_layout.addStretch()
-        list_layout.addLayout(list_bg_layout)
-
-        # List Text Color
-        list_text_layout = QHBoxLayout()
-        list_text_layout.addWidget(QLabel("Text Color:"))
-        self.list_text_color = QPushButton("Select Color")
-        self.list_text_color.clicked.connect(lambda: self._select_color_for_gadget("list_text"))
-        list_text_layout.addWidget(self.list_text_color)
-        list_text_layout.addStretch()
-        list_layout.addLayout(list_text_layout)
-
-        # List Selection Color
-        list_select_layout = QHBoxLayout()
-        list_select_layout.addWidget(QLabel("Selection Color:"))
-        self.list_select_color = QPushButton("Select Color")
-        self.list_select_color.clicked.connect(lambda: self._select_color_for_gadget("list_select"))
-        list_select_layout.addWidget(self.list_select_color)
-        list_select_layout.addStretch()
-        list_layout.addLayout(list_select_layout)
-
-        scroll_layout.addWidget(list_group)
-
-        # Numeric Gadgets
-        numeric_group = QGroupBox("Numeric Gadgets")
-        numeric_group.setAutoFillBackground(True)
-        numeric_layout = QVBoxLayout(numeric_group)
-
-        # Numeric Background Color
-        numeric_bg_layout = QHBoxLayout()
-        numeric_bg_layout.addWidget(QLabel("Background Color:"))
-        self.numeric_bg_color = QPushButton("Select Color")
-        self.numeric_bg_color.clicked.connect(lambda: self._select_color_for_gadget("numeric_bg"))
-        numeric_bg_layout.addWidget(self.numeric_bg_color)
-        numeric_bg_layout.addStretch()
-        numeric_layout.addLayout(numeric_bg_layout)
-
-        # Numeric Text Color
-        numeric_text_layout = QHBoxLayout()
-        numeric_text_layout.addWidget(QLabel("Text Color:"))
-        self.numeric_text_color = QPushButton("Select Color")
-        self.numeric_text_color.clicked.connect(lambda: self._select_color_for_gadget("numeric_text"))
-        numeric_text_layout.addWidget(self.numeric_text_color)
-        numeric_text_layout.addStretch()
-        numeric_layout.addLayout(numeric_text_layout)
-
-        scroll_layout.addWidget(numeric_group)
-
-        # Knob Gadgets
-        knob_group = QGroupBox("Knob Gadgets")
-        knob_group.setAutoFillBackground(True)
-        knob_layout = QVBoxLayout(knob_group)
-
-        # Knob Background Color
-        knob_bg_layout = QHBoxLayout()
-        knob_bg_layout.addWidget(QLabel("Background Color:"))
-        self.knob_bg_color = QPushButton("Select Color")
-        self.knob_bg_color.clicked.connect(lambda: self._select_color_for_gadget("knob_bg"))
-        knob_bg_layout.addWidget(self.knob_bg_color)
-        knob_bg_layout.addStretch()
-        knob_layout.addLayout(knob_bg_layout)
-
-        # Knob Handle Color
-        knob_handle_layout = QHBoxLayout()
-        knob_handle_layout.addWidget(QLabel("Handle Color:"))
-        self.knob_handle_color = QPushButton("Select Color")
-        self.knob_handle_color.clicked.connect(lambda: self._select_color_for_gadget("knob_handle"))
-        knob_handle_layout.addWidget(self.knob_handle_color)
-        knob_handle_layout.addStretch()
-        knob_layout.addLayout(knob_handle_layout)
-
-        scroll_layout.addWidget(knob_group)
-
-        # Levelmeter Gadgets
-        levelmeter_group = QGroupBox("Levelmeter Gadgets")
-        levelmeter_group.setAutoFillBackground(True)
-        levelmeter_layout = QVBoxLayout(levelmeter_group)
-
-        # Levelmeter Background Color
-        levelmeter_bg_layout = QHBoxLayout()
-        levelmeter_bg_layout.addWidget(QLabel("Background Color:"))
-        self.levelmeter_bg_color = QPushButton("Select Color")
-        self.levelmeter_bg_color.clicked.connect(lambda: self._select_color_for_gadget("levelmeter_bg"))
-        levelmeter_bg_layout.addWidget(self.levelmeter_bg_color)
-        levelmeter_bg_layout.addStretch()
-        levelmeter_layout.addLayout(levelmeter_bg_layout)
-
-        # Levelmeter Fill Color
-        levelmeter_fill_layout = QHBoxLayout()
-        levelmeter_fill_layout.addWidget(QLabel("Fill Color:"))
-        self.levelmeter_fill_color = QPushButton("Select Color")
-        self.levelmeter_fill_color.clicked.connect(lambda: self._select_color_for_gadget("levelmeter_fill"))
-        levelmeter_fill_layout.addWidget(self.levelmeter_fill_color)
-        levelmeter_fill_layout.addStretch()
-        levelmeter_layout.addLayout(levelmeter_fill_layout)
-
-        scroll_layout.addWidget(levelmeter_group)
-
-        # Radio Gadgets
-        radio_group = QGroupBox("Radio Gadgets")
-        radio_group.setAutoFillBackground(True)
-        radio_layout = QVBoxLayout(radio_group)
-
-        # Radio Background Color
-        radio_bg_layout = QHBoxLayout()
-        radio_bg_layout.addWidget(QLabel("Background Color:"))
-        self.radio_bg_color = QPushButton("Select Color")
-        self.radio_bg_color.clicked.connect(lambda: self._select_color_for_gadget("radio_bg"))
-        radio_bg_layout.addWidget(self.radio_bg_color)
-        radio_bg_layout.addStretch()
-        radio_layout.addLayout(radio_bg_layout)
-
-        # Radio Text Color
-        radio_text_layout = QHBoxLayout()
-        radio_text_layout.addWidget(QLabel("Text Color:"))
-        self.radio_text_color = QPushButton("Select Color")
-        self.radio_text_color.clicked.connect(lambda: self._select_color_for_gadget("radio_text"))
-        radio_text_layout.addWidget(self.radio_text_color)
-        radio_text_layout.addStretch()
-        radio_layout.addLayout(radio_text_layout)
-
-        scroll_layout.addWidget(radio_group)
-
-        # Cycle Gadgets
-        cycle_group = QGroupBox("Cycle Gadgets")
-        cycle_group.setAutoFillBackground(True)
-        cycle_layout = QVBoxLayout(cycle_group)
-
-        # Cycle Background Color
-        cycle_bg_layout = QHBoxLayout()
-        cycle_bg_layout.addWidget(QLabel("Background Color:"))
-        self.cycle_bg_color = QPushButton("Select Color")
-        self.cycle_bg_color.clicked.connect(lambda: self._select_color_for_gadget("cycle_bg"))
-        cycle_bg_layout.addWidget(self.cycle_bg_color)
-        cycle_bg_layout.addStretch()
-        cycle_layout.addLayout(cycle_bg_layout)
-
-        # Cycle Text Color
-        cycle_text_layout = QHBoxLayout()
-        cycle_text_layout.addWidget(QLabel("Text Color:"))
-        self.cycle_text_color = QPushButton("Select Color")
-        self.cycle_text_color.clicked.connect(lambda: self._select_color_for_gadget("cycle_text"))
-        cycle_text_layout.addWidget(self.cycle_text_color)
-        cycle_text_layout.addStretch()
-        cycle_layout.addLayout(cycle_text_layout)
-
-        scroll_layout.addWidget(cycle_group)
-
-        # Palette Gadgets
-        palette_group = QGroupBox("Palette Gadgets")
-        palette_group.setAutoFillBackground(True)
-        palette_layout = QVBoxLayout(palette_group)
-
-        # Palette Background Color
-        palette_bg_layout = QHBoxLayout()
-        palette_bg_layout.addWidget(QLabel("Background Color:"))
-        self.palette_bg_color = QPushButton("Select Color")
-        self.palette_bg_color.clicked.connect(lambda: self._select_color_for_gadget("palette_bg"))
-        palette_bg_layout.addWidget(self.palette_bg_color)
-        palette_bg_layout.addStretch()
-        palette_layout.addLayout(palette_bg_layout)
-
-        # Palette Border Color
-        palette_border_layout = QHBoxLayout()
-        palette_border_layout.addWidget(QLabel("Border Color:"))
-        self.palette_border_color = QPushButton("Select Color")
-        self.palette_border_color.clicked.connect(lambda: self._select_color_for_gadget("palette_border"))
-        palette_border_layout.addWidget(self.palette_border_color)
-        palette_border_layout.addStretch()
-        palette_layout.addLayout(palette_border_layout)
-
-        scroll_layout.addWidget(palette_group)
-
-        # Popstring Gadgets
-        popstring_group = QGroupBox("Popstring Gadgets")
-        popstring_group.setAutoFillBackground(True)
-        popstring_layout = QVBoxLayout(popstring_group)
-
-        # Popstring Background Color
-        popstring_bg_layout = QHBoxLayout()
-        popstring_bg_layout.addWidget(QLabel("Background Color:"))
-        self.popstring_bg_color = QPushButton("Select Color")
-        self.popstring_bg_color.clicked.connect(lambda: self._select_color_for_gadget("popstring_bg"))
-        popstring_bg_layout.addWidget(self.popstring_bg_color)
-        popstring_bg_layout.addStretch()
-        popstring_layout.addLayout(popstring_bg_layout)
-
-        # Popstring Text Color
-        popstring_text_layout = QHBoxLayout()
-        popstring_text_layout.addWidget(QLabel("Text Color:"))
-        self.popstring_text_color = QPushButton("Select Color")
-        self.popstring_text_color.clicked.connect(lambda: self._select_color_for_gadget("popstring_text"))
-        popstring_text_layout.addWidget(self.popstring_text_color)
-        popstring_text_layout.addStretch()
-        popstring_layout.addLayout(popstring_text_layout)
-
-        scroll_layout.addWidget(popstring_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        return tab
-
-    def _select_color_for_gadget(self, gadget_type): #vers 1
-        """Open color dialog to select color for specific gadget type"""
-        from PyQt6.QtWidgets import QColorDialog
-        from PyQt6.QtGui import QColor
-        
-        current_color = QColor(255, 255, 255)  # Default white
-        color = QColorDialog.getColor(current_color, self, f"Select {gadget_type.replace('_', ' ').title()} Color")
-        
-        if color.isValid():
-            color_name = color.name()
-            # Update the button text to show selected color
-            button_map = {
-                "string_bg": self.string_bg_color,
-                "string_text": self.string_text_color,
-                "string_border": self.string_border_color,
-                "gauge_bg": self.gauge_bg_color,
-                "gauge_fill": self.gauge_fill_color,
-                "gauge_border": self.gauge_border_color,
-                "scale_bg": self.scale_bg_color,
-                "scale_handle": self.scale_handle_color,
-                "colorfield_bg": self.colorfield_bg_color,
-                "colorfield_border": self.colorfield_border_color,
-                "list_bg": self.list_bg_color,
-                "list_text": self.list_text_color,
-                "list_select": self.list_select_color,
-                "numeric_bg": self.numeric_bg_color,
-                "numeric_text": self.numeric_text_color,
-                "knob_bg": self.knob_bg_color,
-                "knob_handle": self.knob_handle_color,
-                "levelmeter_bg": self.levelmeter_bg_color,
-                "levelmeter_fill": self.levelmeter_fill_color,
-                "radio_bg": self.radio_bg_color,
-                "radio_text": self.radio_text_color,
-                "cycle_bg": self.cycle_bg_color,
-                "cycle_text": self.cycle_text_color,
-                "palette_bg": self.palette_bg_color,
-                "palette_border": self.palette_border_color,
-                "popstring_bg": self.popstring_bg_color,
-                "popstring_text": self.popstring_text_color,
-            }
-            
-            if gadget_type in button_map:
-                button_map[gadget_type].setText(f"Selected: {color_name}")
-            
-            # Store the color for later use
-            setattr(self, f"{gadget_type}_color", color_name)
-            print(f"{gadget_type} color selected: {color_name}")
-
-    def _select_shadow_color(self): #vers 1
-        """Open color dialog to select shadow color"""
-        from PyQt6.QtWidgets import QColorDialog
-        from PyQt6.QtGui import QColor
-        
-        current_color = QColor(0, 0, 0, 128)  # Default: black with 50% opacity
-        color = QColorDialog.getColor(current_color, self, "Select Shadow Color")
-        
-        if color.isValid():
-            # For now, just store the color for later use
-            self.shadow_color = color.name()
-            self.shadow_color_button.setText(f"Selected: {color.name()}")
-            print(f"Shadow color selected: {color.name()}")
-
-    def _create_ui_management_tab(self): #vers 1
-        """Create UI Management Components tab - Group, Scrollbar, Listview, Register, Virtgroup, Scrollgroup, Popobject"""
-        tab = QWidget()
-        layout = QVBoxLayout(tab)
-
-        # Instructions
-        info_label = QLabel(
-            "<b>UI Management Components:</b><br>"
-            "Configure container and management components for UI layout."
-        )
-        info_label.setWordWrap(True)
-        info_label.setStyleSheet("padding: 8px; border-radius: 4px;")
-        layout.addWidget(info_label)
-
-        # Scroll area for controls
-        scroll = QScrollArea()
-        scroll.setWidgetResizable(True)
-        scroll.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-
-        scroll_widget = QWidget()
-        scroll_layout = QVBoxLayout(scroll_widget)
-        scroll_layout.setSpacing(15)
-
-        # Group Components
-        group_group = QGroupBox("Group Components")
-        group_group.setAutoFillBackground(True)
-        group_layout = QVBoxLayout(group_group)
-
-        # Group Background Color
-        group_bg_layout = QHBoxLayout()
-        group_bg_layout.addWidget(QLabel("Background Color:"))
-        self.group_bg_color = QPushButton("Select Color")
-        self.group_bg_color.clicked.connect(lambda: self._select_color_for_component("group_bg"))
-        group_bg_layout.addWidget(self.group_bg_color)
-        group_bg_layout.addStretch()
-        group_layout.addLayout(group_bg_layout)
-
-        # Group Border Color
-        group_border_layout = QHBoxLayout()
-        group_border_layout.addWidget(QLabel("Border Color:"))
-        self.group_border_color = QPushButton("Select Color")
-        self.group_border_color.clicked.connect(lambda: self._select_color_for_component("group_border"))
-        group_border_layout.addWidget(self.group_border_color)
-        group_border_layout.addStretch()
-        group_layout.addLayout(group_border_layout)
-
-        scroll_layout.addWidget(group_group)
-
-        # Scrollbar Components
-        scrollbar_group = QGroupBox("Scrollbar Components")
-        scrollbar_group.setAutoFillBackground(True)
-        scrollbar_layout = QVBoxLayout(scrollbar_group)
-
-        # Scrollbar Background Color
-        scrollbar_bg_layout = QHBoxLayout()
-        scrollbar_bg_layout.addWidget(QLabel("Background Color:"))
-        self.scrollbar_bg_color = QPushButton("Select Color")
-        self.scrollbar_bg_color.clicked.connect(lambda: self._select_color_for_component("scrollbar_bg"))
-        scrollbar_bg_layout.addWidget(self.scrollbar_bg_color)
-        scrollbar_bg_layout.addStretch()
-        scrollbar_layout.addLayout(scrollbar_bg_layout)
-
-        # Scrollbar Handle Color
-        scrollbar_handle_layout = QHBoxLayout()
-        scrollbar_handle_layout.addWidget(QLabel("Handle Color:"))
-        self.scrollbar_handle_color = QPushButton("Select Color")
-        self.scrollbar_handle_color.clicked.connect(lambda: self._select_color_for_component("scrollbar_handle"))
-        scrollbar_handle_layout.addWidget(self.scrollbar_handle_color)
-        scrollbar_handle_layout.addStretch()
-        scrollbar_layout.addLayout(scrollbar_handle_layout)
-
-        # Scrollbar Width
-        scrollbar_width_layout = QHBoxLayout()
-        scrollbar_width_layout.addWidget(QLabel("Width:"))
-        self.scrollbar_width_slider = QSlider(Qt.Orientation.Horizontal)
-        self.scrollbar_width_slider.setRange(8, 20)
-        self.scrollbar_width_slider.setValue(12)
-        self.scrollbar_width_slider.setTickPosition(QSlider.TickPosition.TicksBelow)
-        self.scrollbar_width_slider.setTickInterval(2)
-        scrollbar_width_layout.addWidget(self.scrollbar_width_slider)
-        self.scrollbar_width_label = QLabel("12px")
-        self.scrollbar_width_label.setFixedWidth(40)
-        scrollbar_width_layout.addWidget(self.scrollbar_width_label)
-        scrollbar_layout.addLayout(scrollbar_width_layout)
-
-        self.scrollbar_width_slider.valueChanged.connect(
-            lambda v: self.scrollbar_width_label.setText(f"{v}px")
-        )
-
-        scroll_layout.addWidget(scrollbar_group)
-
-        # Listview Components
-        listview_group = QGroupBox("Listview Components")
-        listview_group.setAutoFillBackground(True)
-        listview_layout = QVBoxLayout(listview_group)
-
-        # Listview Background Color
-        listview_bg_layout = QHBoxLayout()
-        listview_bg_layout.addWidget(QLabel("Background Color:"))
-        self.listview_bg_color = QPushButton("Select Color")
-        self.listview_bg_color.clicked.connect(lambda: self._select_color_for_component("listview_bg"))
-        listview_bg_layout.addWidget(self.listview_bg_color)
-        listview_bg_layout.addStretch()
-        listview_layout.addLayout(listview_bg_layout)
-
-        # Listview Text Color
-        listview_text_layout = QHBoxLayout()
-        listview_text_layout.addWidget(QLabel("Text Color:"))
-        self.listview_text_color = QPushButton("Select Color")
-        self.listview_text_color.clicked.connect(lambda: self._select_color_for_component("listview_text"))
-        listview_text_layout.addWidget(self.listview_text_color)
-        listview_text_layout.addStretch()
-        listview_layout.addLayout(listview_text_layout)
-
-        # Listview Selection Color
-        listview_select_layout = QHBoxLayout()
-        listview_select_layout.addWidget(QLabel("Selection Color:"))
-        self.listview_select_color = QPushButton("Select Color")
-        self.listview_select_color.clicked.connect(lambda: self._select_color_for_component("listview_select"))
-        listview_select_layout.addWidget(self.listview_select_color)
-        listview_select_layout.addStretch()
-        listview_layout.addLayout(listview_select_layout)
-
-        scroll_layout.addWidget(listview_group)
-
-        # Register Components
-        register_group = QGroupBox("Register Components")
-        register_group.setAutoFillBackground(True)
-        register_layout = QVBoxLayout(register_group)
-
-        # Register Background Color
-        register_bg_layout = QHBoxLayout()
-        register_bg_layout.addWidget(QLabel("Background Color:"))
-        self.register_bg_color = QPushButton("Select Color")
-        self.register_bg_color.clicked.connect(lambda: self._select_color_for_component("register_bg"))
-        register_bg_layout.addWidget(self.register_bg_color)
-        register_bg_layout.addStretch()
-        register_layout.addLayout(register_bg_layout)
-
-        # Register Text Color
-        register_text_layout = QHBoxLayout()
-        register_text_layout.addWidget(QLabel("Text Color:"))
-        self.register_text_color = QPushButton("Select Color")
-        self.register_text_color.clicked.connect(lambda: self._select_color_for_component("register_text"))
-        register_text_layout.addWidget(self.register_text_color)
-        register_text_layout.addStretch()
-        register_layout.addLayout(register_text_layout)
-
-        scroll_layout.addWidget(register_group)
-
-        # Virtgroup Components
-        virtgroup_group = QGroupBox("Virtgroup Components")
-        virtgroup_group.setAutoFillBackground(True)
-        virtgroup_layout = QVBoxLayout(virtgroup_group)
-
-        # Virtgroup Background Color
-        virtgroup_bg_layout = QHBoxLayout()
-        virtgroup_bg_layout.addWidget(QLabel("Background Color:"))
-        self.virtgroup_bg_color = QPushButton("Select Color")
-        self.virtgroup_bg_color.clicked.connect(lambda: self._select_color_for_component("virtgroup_bg"))
-        virtgroup_bg_layout.addWidget(self.virtgroup_bg_color)
-        virtgroup_bg_layout.addStretch()
-        virtgroup_layout.addLayout(virtgroup_bg_layout)
-
-        # Virtgroup Border Color
-        virtgroup_border_layout = QHBoxLayout()
-        virtgroup_border_layout.addWidget(QLabel("Border Color:"))
-        self.virtgroup_border_color = QPushButton("Select Color")
-        self.virtgroup_border_color.clicked.connect(lambda: self._select_color_for_component("virtgroup_border"))
-        virtgroup_border_layout.addWidget(self.virtgroup_border_color)
-        virtgroup_border_layout.addStretch()
-        virtgroup_layout.addLayout(virtgroup_border_layout)
-
-        scroll_layout.addWidget(virtgroup_group)
-
-        # Scrollgroup Components
-        scrollgroup_group = QGroupBox("Scrollgroup Components")
-        scrollgroup_group.setAutoFillBackground(True)
-        scrollgroup_layout = QVBoxLayout(scrollgroup_group)
-
-        # Scrollgroup Background Color
-        scrollgroup_bg_layout = QHBoxLayout()
-        scrollgroup_bg_layout.addWidget(QLabel("Background Color:"))
-        self.scrollgroup_bg_color = QPushButton("Select Color")
-        self.scrollgroup_bg_color.clicked.connect(lambda: self._select_color_for_component("scrollgroup_bg"))
-        scrollgroup_bg_layout.addWidget(self.scrollgroup_bg_color)
-        scrollgroup_bg_layout.addStretch()
-        scrollgroup_layout.addLayout(scrollgroup_bg_layout)
-
-        # Scrollgroup Border Color
-        scrollgroup_border_layout = QHBoxLayout()
-        scrollgroup_border_layout.addWidget(QLabel("Border Color:"))
-        self.scrollgroup_border_color = QPushButton("Select Color")
-        self.scrollgroup_border_color.clicked.connect(lambda: self._select_color_for_component("scrollgroup_border"))
-        scrollgroup_border_layout.addWidget(self.scrollgroup_border_color)
-        scrollgroup_border_layout.addStretch()
-        scrollgroup_layout.addLayout(scrollgroup_border_layout)
-
-        scroll_layout.addWidget(scrollgroup_group)
-
-        # Popobject Components
-        popobject_group = QGroupBox("Popobject Components")
-        popobject_group.setAutoFillBackground(True)
-        popobject_layout = QVBoxLayout(popobject_group)
-
-        # Popobject Background Color
-        popobject_bg_layout = QHBoxLayout()
-        popobject_bg_layout.addWidget(QLabel("Background Color:"))
-        self.popobject_bg_color = QPushButton("Select Color")
-        self.popobject_bg_color.clicked.connect(lambda: self._select_color_for_component("popobject_bg"))
-        popobject_bg_layout.addWidget(self.popobject_bg_color)
-        popobject_bg_layout.addStretch()
-        popobject_layout.addLayout(popobject_bg_layout)
-
-        # Popobject Border Color
-        popobject_border_layout = QHBoxLayout()
-        popobject_border_layout.addWidget(QLabel("Border Color:"))
-        self.popobject_border_color = QPushButton("Select Color")
-        self.popobject_border_color.clicked.connect(lambda: self._select_color_for_component("popobject_border"))
-        popobject_border_layout.addWidget(self.popobject_border_color)
-        popobject_border_layout.addStretch()
-        popobject_layout.addLayout(popobject_border_layout)
-
-        scroll_layout.addWidget(popobject_group)
-
-        scroll_layout.addStretch()
-        scroll.setWidget(scroll_widget)
-        layout.addWidget(scroll)
-
-        return tab
-
-    def _select_color_for_component(self, component_type): #vers 1
-        """Open color dialog to select color for specific UI component type"""
-        from PyQt6.QtWidgets import QColorDialog
-        from PyQt6.QtGui import QColor
-        
-        current_color = QColor(255, 255, 255)  # Default white
-        color = QColorDialog.getColor(current_color, self, f"Select {component_type.replace('_', ' ').title()} Color")
-        
-        if color.isValid():
-            color_name = color.name()
-            # Update the button text to show selected color
-            button_map = {
-                "group_bg": self.group_bg_color,
-                "group_border": self.group_border_color,
-                "scrollbar_bg": self.scrollbar_bg_color,
-                "scrollbar_handle": self.scrollbar_handle_color,
-                "listview_bg": self.listview_bg_color,
-                "listview_text": self.listview_text_color,
-                "listview_select": self.listview_select_color,
-                "register_bg": self.register_bg_color,
-                "register_text": self.register_text_color,
-                "virtgroup_bg": self.virtgroup_bg_color,
-                "virtgroup_border": self.virtgroup_border_color,
-                "scrollgroup_bg": self.scrollgroup_bg_color,
-                "scrollgroup_border": self.scrollgroup_border_color,
-                "popobject_bg": self.popobject_bg_color,
-                "popobject_border": self.popobject_border_color,
-            }
-            
-            if component_type in button_map:
-                button_map[component_type].setText(f"Selected: {color_name}")
-            
-            # Store the color for later use
-            setattr(self, f"{component_type}_color", color_name)
-            print(f"{component_type} color selected: {color_name}")
 
     # ===== GLOBAL SLIDER HANDLERS =====
 
-    def _on_global_hue_changed(self, value): #vers 2
-        """Handle global hue slider change - applies to ALL colors"""
-        self.global_hue_value.setText(str(value))
-        hue_shift = value
-        sat_shift = self.global_sat_slider.value()
-        bri_shift = self.global_bri_slider.value()
-        self.apply_global_hsb_to_all_colors(hue_shift, sat_shift, bri_shift)
-
-    def _on_global_sat_changed(self, value): #vers 2
-        """Handle global saturation slider change - applies to ALL colors"""
-        self.global_sat_value.setText(str(value))
-        hue_shift = self.global_hue_slider.value()
-        sat_shift = value
-        bri_shift = self.global_bri_slider.value()
-        self.apply_global_hsb_to_all_colors(hue_shift, sat_shift, bri_shift)
-
-    def _on_global_bri_changed(self, value): #vers 2
-        """Handle global brightness slider change - applies to ALL colors"""
-        self.global_bri_value.setText(str(value))
-        hue_shift = self.global_hue_slider.value()
-        sat_shift = self.global_sat_slider.value()
-        bri_shift = value
-        self.apply_global_hsb_to_all_colors(hue_shift, sat_shift, bri_shift)
-
-    def apply_global_hsb_to_all_colors(self, hue_shift, sat_shift, bri_shift): #vers 3
-        """Apply HSB adjustments to ALL theme colors globally - respects locks"""
-        if not hasattr(self, 'color_editors'):
-            return
-
-        if not hasattr(self, 'theme_selector_combo'):
-            return
-
-        current_theme = self.theme_selector_combo.currentData()
-        if not current_theme:
-            return
-
-        original_colors = self.app_settings.get_theme_colors(current_theme)
-
-        # Apply adjustments to each color
-        for color_key, original_hex in original_colors.items():
-            if color_key not in self.color_editors:
-                continue
-
-            editor = self.color_editors[color_key]
-
-            # SKIP if locked
-            if editor.is_locked:
-                continue
-
-            # Convert to HSL
-            h, s, l = rgb_to_hsl(original_hex)
-
-            # Apply shifts
-            h = (h + hue_shift) % 360
-            s = max(0, min(100, s + sat_shift))
-            l = max(0, min(100, l + bri_shift))
-
-            # Convert back to hex
-            new_hex = hsl_to_rgb(h, s, l)
-
-            # Update the color editor
-            editor.update_color(new_hex)
-
-            # Store modified color
-            if not hasattr(self, '_modified_colors'):
-                self._modified_colors = {}
-            self._modified_colors[color_key] = new_hex
-
-    def _reset_global_sliders(self): #vers 1
-        """Reset global HSB sliders to default (0)"""
-        self.global_hue_slider.setValue(0)
-        self.global_sat_slider.setValue(0)
-        self.global_bri_slider.setValue(0)
-
-        current_theme = self.theme_selector_combo.currentData()
-        if current_theme:
-            original_colors = self.app_settings.get_theme_colors(current_theme)
-            self._modified_colors = original_colors.copy()
-
-            for color_key, editor in self.color_editors.items():
-                if color_key in original_colors:
-                    editor.update_color(original_colors[color_key])
-
-    def _lock_all_colors(self): #vers 1
-        """Lock all color editors"""
-        if hasattr(self, 'color_editors'):
-            for editor in self.color_editors.values():
-                editor.set_locked(True)
-
-    def _unlock_all_colors(self): #vers 1
-        """Unlock all color editors"""
-        if hasattr(self, 'color_editors'):
-            for editor in self.color_editors.values():
-                editor.set_locked(False)
-
     # ===== THEME MANAGEMENT =====
 
-    def _on_theme_changed(self, theme_name): #vers 3
-        """Handle theme selection change — applies live to entire app when checked."""
-        theme_key = None
-        for key, data in self.app_settings.themes.items():
-            if data.get("name", key) == theme_name:
-                theme_key = key
-                break
-
-        if not theme_key:
-            return
-
-        self._load_theme_colors(theme_key)
-
-        # Re-apply stylesheet so dialog colours update immediately
-        try:
-            self.setStyleSheet(self.app_settings.get_stylesheet())
-        except Exception:
-            pass
-
-        if hasattr(self, 'instant_apply_check') and self.instant_apply_check.isChecked():
-            # Persist the choice
-            self.app_settings.current_settings["theme"] = theme_key
-
-            # Apply full stylesheet to the app
-            try:
-                from PyQt6.QtWidgets import QApplication
-                stylesheet = self.app_settings.get_stylesheet()
-                QApplication.instance().setStyleSheet(stylesheet)
-            except Exception:
-                pass
-
-            # Apply to this dialog too
-            try:
-                stylesheet = self.app_settings.get_stylesheet()
-                self.setStyleSheet(stylesheet)
-            except Exception:
-                pass
-
-            # Refresh IMG Factory-specific widgets (taskbar, table, icons)
-            try:
-                mw = self.parent()
-                if mw is None:
-                    # Non-modal — find main window via QApplication
-                    from PyQt6.QtWidgets import QApplication
-                    for w in QApplication.topLevelWidgets():
-                        if hasattr(w, 'app_settings') and hasattr(w, 'gui_layout'):
-                            mw = w
-                            break
-                if mw and hasattr(mw, 'app_settings'):
-                    colors = mw.app_settings.get_theme_colors() or {}
-                    icon_color = colors.get('text_primary', '#cccccc')
-                    if hasattr(mw, 'gui_layout'):
-                        if hasattr(mw.gui_layout, 'refresh_icons'):
-                            mw.gui_layout.refresh_icons(icon_color)
-                        if hasattr(mw.gui_layout, 'apply_table_theme'):
-                            mw.gui_layout.apply_table_theme()
-                    if hasattr(mw, 'tool_taskbar'):
-                        mw.tool_taskbar.apply_theme(colors)
-            except Exception:
-                pass
-
-            # Emit signal
-            self.themeChanged.emit(theme_key)
-
-    def _load_theme_colors(self, theme_key): #vers 3
-        """Load colors for selected theme into editors — clears undo history."""
-        if hasattr(self, "_color_history"): self._color_history.clear()
-        _ub = getattr(self, "_dialog_undo_btn", None)
-        if _ub: _ub.setEnabled(False); _ub.setToolTip("Nothing to undo")
-        if theme_key in self.app_settings.themes:
-            colors = self.app_settings.themes[theme_key].get("colors", {})
-
-            for color_key, editor in self.color_editors.items():
-                color_value = colors.get(color_key, "#ffffff")
-                editor.set_color(color_value)
-
-    def _on_theme_color_changed(self, color_key, hex_value): #vers 2
-        """Handle individual color changes — push undo snapshot first."""
-        if not hasattr(self, '_modified_colors'):
-            self._modified_colors = {}
-
-        # Push current state to undo history before applying change
-        old_val = self._modified_colors.get(color_key)
-        if old_val is None:
-            # First change for this key — get current editor value
-            editor = self.color_editors.get(color_key)
-            old_val = editor.color_input.text() if editor else '#ffffff'
-        if old_val != hex_value:
-            self._push_undo(color_key, old_val)
-
-        self._modified_colors[color_key] = hex_value
-
-    def _on_color_changed(self, element_key, hex_color): #vers 1
-        """Handle color change from color picker"""
-        if not hasattr(self, '_modified_colors'):
-            self._modified_colors = self.app_settings.get_theme_colors().copy()
-        self._modified_colors[element_key] = hex_color
-
-    def _apply_picked_color(self): #vers 1
-        """Apply picked color to selected element"""
-        picked_color = self.color_picker.current_color
-        selected_data = self.selected_element_combo.currentData()
-
-        if selected_data and picked_color:
-            if selected_data in self.color_editors:
-                self.color_editors[selected_data].set_color(picked_color)
-
-            if hasattr(self, 'demo_log'):
-                element_name = self.selected_element_combo.currentText()
-                self.demo_log.append(f"Applied {picked_color} to {element_name}")
-
-    def _refresh_themes(self): #vers 1
-        """Refresh themes from disk"""
-        current_theme = self.theme_selector_combo.currentData()
-        self.app_settings.refresh_themes()
-
-        self.theme_selector_combo.clear()
-        for theme_key, theme_data in self.app_settings.themes.items():
-            display_name = theme_data.get("name", theme_key)
-            self.theme_selector_combo.addItem(display_name, theme_key)
-
-        index = self.theme_selector_combo.findData(current_theme)
-        if index >= 0:
-            self.theme_selector_combo.setCurrentIndex(index)
-
-    def refresh_themes_in_dialog(self): #vers 1
-        """Refresh themes in settings dialog"""
-        if hasattr(self, 'demo_theme_combo'):
-            current_theme = self.demo_theme_combo.currentText()
-            self.app_settings.refresh_themes()
-
-            self.demo_theme_combo.clear()
-            for theme_key in self.app_settings.themes.keys():
-                self.demo_theme_combo.addItem(theme_key)
-
-            index = self.demo_theme_combo.findText(current_theme)
-            if index >= 0:
-                self.demo_theme_combo.setCurrentIndex(index)
-
-            if hasattr(self, 'demo_log'):
-                self.demo_log.append(f"Refreshed: {len(self.app_settings.themes)} themes")
-
-
     # ===== SETTINGS MANAGEMENT =====
-
-    def _load_current_settings(self): #vers 5
-        """Load current settings into UI"""
-        # Set theme
-        if hasattr(self, 'theme_selector_combo'):
-            current_theme = self.app_settings.current_settings.get("theme", "App_Factory")
-            index = self.theme_selector_combo.findData(current_theme)
-            if index >= 0:
-                self.theme_selector_combo.setCurrentIndex(index)
-
-       # Backward compatibility: migrate old font_family/font_size to default_font_*
-        if 'font_family' in self.app_settings.current_settings and 'default' in self.font_controls:
-            old_family = self.app_settings.current_settings.get('font_family', 'Segoe UI')
-            old_size = self.app_settings.current_settings.get('font_size', 9)
-
-            if 'default_font_family' not in self.app_settings.current_settings:
-                self.app_settings.current_settings['default_font_family'] = old_family
-                self.app_settings.current_settings['default_font_size'] = old_size
-                self.font_controls['default']['family'].setCurrentFont(QFont(old_family))
-                self.font_controls['default']['size'].setValue(old_size)
-
-        # Load font settings
-        if hasattr(self, 'font_controls'):
-            self._load_font_settings()
-
-        # Set interface settings
-        if hasattr(self, 'font_family_combo'):
-            self.font_family_combo.setCurrentText(
-                self.app_settings.current_settings.get("font_family", "Segoe UI")
-            )
-        if hasattr(self, 'font_size_spin'):
-            self.font_size_spin.setValue(
-                self.app_settings.current_settings.get("font_size", 9)
-            )
-        if hasattr(self, 'tooltips_check'):
-            self.tooltips_check.setChecked(
-                self.app_settings.current_settings.get("show_tooltips", True)
-            )
-        if hasattr(self, 'menu_icons_check'):
-            self.menu_icons_check.setChecked(
-                self.app_settings.current_settings.get("show_menu_icons", True)
-            )
-        if hasattr(self, 'button_icons_check'):
-            self.button_icons_check.setChecked(
-                self.app_settings.current_settings.get("show_button_icons", False)
-            )
-
-            # Button display mode
-        if hasattr(self, 'button_display_combo'):
-            current_mode = self.app_settings.current_settings.get("button_display_mode", "both")
-            mode_map = {"both": 0, "icons": 1, "text": 2}
-            self.button_display_combo.setCurrentIndex(mode_map.get(current_mode, 0))
-
-        # Window controls
-        if hasattr(self, 'custom_gadgets_check'):
-            self.custom_gadgets_check.setChecked(
-                self.app_settings.current_settings.get("use_custom_gadgets", False)
-            )
-        if hasattr(self, 'corner_resize_check'):
-            self.corner_resize_check.setChecked(
-                self.app_settings.current_settings.get("enable_corner_resize", True)
-            )
-
-        # Interface settings
-        if hasattr(self, 'tooltips_check'):
-            self.tooltips_check.setChecked(
-                self.app_settings.current_settings.get("show_tooltips", True)
-            )
-        if hasattr(self, 'menu_icons_check'):
-            self.menu_icons_check.setChecked(
-                self.app_settings.current_settings.get("show_menu_icons", True)
-            )
-        if hasattr(self, 'use_svg_icons_check'):
-            self.use_svg_icons_check.setChecked(
-                self.app_settings.current_settings.get("use_svg_icons", True)
-            )
-
-    def _get_dialog_settings(self): #vers 2
-        """Collect all settings from dialog controls"""
-        settings = {}
-
-        # Get theme from demo tab if available
-        if hasattr(self, 'demo_theme_combo'):
-            settings["theme"] = self.demo_theme_combo.currentText()
-        elif hasattr(self, 'theme_selector_combo'):
-            theme_data = self.theme_selector_combo.currentData()
-            if theme_data:
-                settings["theme"] = theme_data
-        else:
-            settings["theme"] = self.app_settings.current_settings["theme"]
-
-        # Font settings
-        if hasattr(self, 'font_family_combo'):
-            settings["font_family"] = self.font_family_combo.currentText()
-        if hasattr(self, 'font_size_spin'):
-            settings["font_size"] = self.font_size_spin.value()
-
-        # Interface settings
-        if hasattr(self, 'tooltips_check'):
-            settings["show_tooltips"] = self.tooltips_check.isChecked()
-        if hasattr(self, 'menu_icons_check'):
-            settings["show_menu_icons"] = self.menu_icons_check.isChecked()
-        if hasattr(self, 'button_icons_check'):
-            settings["show_button_icons"] = self.button_icons_check.isChecked()
-
-        # Button display mode
-        if hasattr(self, 'button_display_combo'):
-            mode_index = self.button_display_combo.currentIndex()
-            mode_map = {0: "both", 1: "icons", 2: "text"}
-            settings["button_display_mode"] = mode_map.get(mode_index, "both")
-
-        # Tab content mode
-        if hasattr(self, 'tab_content_mode_combo') and self.tab_content_mode_combo:
-            tab_map = {0: "both", 1: "icon", 2: "text"}
-            settings["tab_content_mode"] = tab_map.get(
-                self.tab_content_mode_combo.currentIndex(), "both")
-
-        # Window controls
-        if hasattr(self, 'custom_gadgets_check'):
-            settings["use_custom_gadgets"] = self.custom_gadgets_check.isChecked()
-        if hasattr(self, 'corner_resize_check'):
-            settings["enable_corner_resize"] = self.corner_resize_check.isChecked()
-
-        # Interface settings
-        if hasattr(self, 'tooltips_check'):
-            settings["show_tooltips"] = self.tooltips_check.isChecked()
-        if hasattr(self, 'menu_icons_check'):
-            settings["show_menu_icons"] = self.menu_icons_check.isChecked()
-        if hasattr(self, 'use_svg_icons_check'):
-            settings["use_svg_icons"] = self.use_svg_icons_check.isChecked()
-
-        # Button & titlebar sizes
-        for attr, key in (
-            ("_tb_height_spin",   "titlebar_button_height"),
-            ("_tb_btn_size_spin", "titlebar_button_size"),
-            ("_tb_icon_spin",     "titlebar_icon_size"),
-            ("_btn_height_spin",  "button_size"),
-        ):
-            spin = getattr(self, attr, None)
-            if spin:
-                settings[key] = spin.value()
-
-        # Panel effect + button style
-        if hasattr(self, "_panel_effect_combo") and self._panel_effect_combo:
-            settings["panel_effect_type"] =                 ["none","fill","gradient","pattern"][self._panel_effect_combo.currentIndex()]
-        if hasattr(self, "_btn_style_radios"):
-            for key, rb in self._btn_style_radios.items():
-                if rb.isChecked():
-                    settings["button_style"] = key
-                    break
-        if hasattr(self, "_tint_enabled_cb") and self._tint_enabled_cb:
-            settings["use_pastel_buttons"] = self._tint_enabled_cb.isChecked()
-
-        # Debug settings
-        if hasattr(self, 'pin_warn_popup_check'):
-            settings["pin_warn_popup"] = self.pin_warn_popup_check.isChecked()
-        if hasattr(self, 'pin_warn_log_check'):
-            settings["pin_warn_log"] = self.pin_warn_log_check.isChecked()
-        if hasattr(self, 'rename_notify_popup_check'):
-            settings["rename_notify_popup"] = self.rename_notify_popup_check.isChecked()
-        if hasattr(self, 'rename_notify_log_check'):
-            settings["rename_notify_log"] = self.rename_notify_log_check.isChecked()
-        if hasattr(self, 'debug_enabled_check'):
-            settings["debug_mode"] = self.debug_enabled_check.isChecked()
-        if hasattr(self, 'debug_level_combo'):
-            settings["debug_level"] = self.debug_level_combo.currentText()
-        if hasattr(self, 'debug_categories'):
-            enabled_categories = []
-            for category, checkbox in self.debug_categories.items():
-                if checkbox.isChecked():
-                    enabled_categories.append(category)
-            settings["debug_categories"] = enabled_categories
-
-        return settings
-
-    def _collect_settings_contributions(self): #vers 1
-        """Find any docked tool currently open as a tab in the main
-        window that exposes get_settings_contribution()"""
-        contributions = []
-        mw = getattr(self, 'main_window', None)
-        tab_widget = getattr(mw, 'main_tab_widget', None)
-        if tab_widget is None:
-            return contributions
-        seen_ids = set()
-        for i in range(tab_widget.count()):
-            page = tab_widget.widget(i)
-            if page is None:
-                continue
-            candidates = [page] + page.findChildren(QWidget)
-            for w in candidates:
-                if id(w) in seen_ids:
-                    continue
-                get_contrib = getattr(w, 'get_settings_contribution', None)
-                if get_contrib is None or not callable(get_contrib):
-                    continue
-                seen_ids.add(id(w))
-                try:
-                    extra_tabs, apply_fn = get_contrib()
-                except Exception as e:
-                    print(f"[Settings] get_settings_contribution failed for {w}: {e}")
-                    continue
-                contributions.extend(extra_tabs)
-                if callable(apply_fn):
-                    self._extra_apply_callbacks.append(apply_fn)
-        return contributions
-
-    def _apply_settings(self): #vers 6
-        """Apply settings permanently and save to appfactory.settings.json AND theme files"""
-        new_settings = self._get_dialog_settings()
-        old_theme = self.app_settings.current_settings["theme"]
-        old_custom_gadgets = self.app_settings.current_settings.get("use_custom_gadgets", False)
-
-        # Update settings
-        self.app_settings.current_settings.update(new_settings)
-
-        # Save font settings if modified
-        if hasattr(self, 'font_controls'):
-            self._save_font_settings()
-
-        # Save all modified colors, button colors and settings to theme JSON
-        modified = {}
-        if hasattr(self, '_modified_colors') and self._modified_colors:
-            modified.update(self._modified_colors)
-        if hasattr(self, '_modified_button_colors') and self._modified_button_colors:
-            modified.update(self._modified_button_colors)
-        if hasattr(self, 'handle_style_combo'):
-            modified['handle_style'] = self.handle_style_combo.currentText()
-        if modified:
-            current_theme = self.app_settings.current_settings["theme"]
-            if current_theme in self.app_settings.themes:
-                if "colors" not in self.app_settings.themes[current_theme]:
-                    self.app_settings.themes[current_theme]["colors"] = {}
-                self.app_settings.themes[current_theme]["colors"].update(modified)
-
-                theme_data = self.app_settings.themes[current_theme]
-                success = self.app_settings.save_theme(current_theme, theme_data)
-
-                if success:
-                    print(f"Saved {len(modified)} color changes to theme: {current_theme}")
-                else:
-                    print(f"Failed to save theme: {current_theme}")
-                    QMessageBox.warning(
-                        self,
-                        "Theme Save Warning",
-                        f"Settings applied but could not save theme file.\n"
-                        f"Changes may be lost on restart.\n\n"
-                        f"Check file permissions for themes/{current_theme}.json"
-                    )
-
-        # Save settings to appfactory.settings.json
-        self.app_settings.save_settings()
-
-        # Apply theme and update icons
-        stylesheet = self.app_settings.get_stylesheet()
-        self.setStyleSheet(stylesheet)
-
-        # Emit signals
-        if new_settings["theme"] != old_theme:
-            self.themeChanged.emit(new_settings["theme"])
-
-        # Check if custom gadgets setting changed
-        new_custom_gadgets = new_settings.get("use_custom_gadgets", False)
-        if old_custom_gadgets != new_custom_gadgets:
-            QMessageBox.information(
-                self,
-                "Restart Required",
-                "Window gadget changes will take effect after restarting the application."
-            )
-
-        # Re-apply stylesheet to dialog so colour changes show immediately
-        try:
-            self.setStyleSheet(self.app_settings.get_stylesheet())
-        except Exception:
-            pass
-
-        self.settingsChanged.emit()
-
-        # Apply panel effects and button/progressbar styles to main window
-        try:
-            mw = getattr(self, 'main_window', None) or self.parent()
-            if mw and hasattr(mw, 'setStyleSheet'):
-                apply_panel_effects(mw, self.app_settings)
-                mw.setStyleSheet(self.app_settings.get_stylesheet())
-            # Always re-apply to the dialog itself
-            self.setStyleSheet(self.app_settings.get_stylesheet())
-        except Exception as _pe:
-            print(f"Panel effects error: {_pe}")
-
-        # Apply any settings contributed by docked tools (Map
-        # Workshop, etc.)
-        for extra_apply in getattr(self, '_extra_apply_callbacks', []):
-            try:
-                extra_apply()
-            except Exception as e:
-                print(f"[Settings] A docked tool's settings apply failed: {e}")
-
-        QMessageBox.information(
-            self,
-            "Applied",
-            f"Settings saved successfully!\n\n"
-            f"Active theme: {new_settings['theme']}\n"
-            f"Colors modified: {len(self._modified_colors) if hasattr(self, '_modified_colors') else 0}"
-        )
-
-        # Clear modified colors after saving
-        if hasattr(self, '_modified_colors'):
-            self._modified_colors = {}
-
-    def _reset_to_defaults(self): #vers 1
-        """Reset to default settings"""
-        reply = QMessageBox.question(
-            self,
-            "Reset to Defaults",
-            "This will reset all settings to their default values.\n\nAre you sure?",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
-            QMessageBox.StandardButton.No
-        )
-
-        if reply == QMessageBox.StandardButton.Yes:
-            self.app_settings.current_settings = self.app_settings.default_settings.copy()
-            self._load_current_settings()
-            QMessageBox.information(self, "Reset", "Settings reset to defaults")
-
-    def _clear_debug_log(self): #vers 1
-        """Clear the activity log"""
-        if hasattr(self.parent(), 'gui_layout') and hasattr(self.parent().gui_layout, 'log'):
-            self.parent().gui_layout.log.clear()
-            if hasattr(self.parent(), 'log_message'):
-                self.parent().log_message("Debug log cleared")
-        else:
-            QMessageBox.information(self, "Clear Log", "Activity log cleared (if available).")
-
-    def _ok_clicked(self): #vers 1
-        """OK button clicked"""
-        self._apply_settings()
-        self.accept()
-
-
-
-    def _save_current_theme(self): #vers 2
-        """Save modifications to the currently selected theme file in themes/"""
-        current_theme_key = self.theme_selector_combo.currentData()
-
-        if not current_theme_key:
-            QMessageBox.warning(self, "No Theme", "No theme selected to save.")
-            return
-
-        # Get current theme data as base (deep copy to preserve everything)
-        import copy
-        theme_data = copy.deepcopy(self.app_settings.themes.get(current_theme_key, {}))
-
-        # Update only the color values from editors (preserve all other color section data)
-        if "colors" not in theme_data:
-            theme_data["colors"] = {}
-
-        for color_key, editor in self.color_editors.items():
-            theme_data["colors"][color_key] = editor.color_input.text()
-
-        # Save panel effect settings into theme (non-colour controls)
-        cs = self.app_settings.current_settings
-        for key in ("panel_fill_dir", "panel_grad_dir", "panel_pattern_style",
-                    "panel_pattern_scale", "panel_effect_type",
-                    "panel_bg_image", "panel_bg_image_mode", "panel_bg_image_opacity",
-                    "button_style", "progressbar_style", "progressbar_height"):
-            if key in cs:
-                theme_data[key] = cs[key]
-
-        # Collect gadget styles if modified
-        if hasattr(self, '_gadget_modified') and self._gadget_modified:
-            gadget_styles = self._collect_gadget_styles()
-            theme_data["styles"] = gadget_styles
-
-        # Save theme to themes/ directory
-        success = self.app_settings.save_theme_to_file(current_theme_key, theme_data)
-
-        if success:
-            # Update in-memory theme
-            self.app_settings.themes[current_theme_key] = theme_data
-
-            theme_file = self.app_settings.themes_dir / f"{current_theme_key}.json"
-            QMessageBox.information(
-                self, "Saved",
-                f"Theme '{current_theme_key}' saved successfully!\n\nFile: {theme_file}"
-            )
-        else:
-            QMessageBox.warning(
-                self, "Save Failed",
-                f"Failed to save theme '{current_theme_key}' to themes/ directory."
-            )
-
-
-    def _save_theme_as(self): #vers 7
-        """Save current theme as a new theme with file dialog - PRESERVES ALL DATA"""
-        from PyQt6.QtWidgets import QInputDialog, QFileDialog, QMessageBox
-        import json
-        import copy
-        import os
-
-        # Ask for new theme name
-        theme_name, ok = QInputDialog.getText(
-            self,
-            "Save Theme As",
-            "Theme Naming Guidelines:\n"
-            "• Dark themes: Add _Dark suffix (e.g., Ocean_Dark)\n"
-            "• Light themes: Add _Light suffix (e.g., Ocean_Light)\n\n"
-            "Enter new theme name:",
-            text="My_Custom_Theme"
-        )
-
-        if not ok or not theme_name:
-            return
-
-        # Create safe filename
-        safe_filename = "".join(c if c.isalnum() or c in (' ', '_', '-') else '_' for c in theme_name)
-        safe_filename = safe_filename.replace(' ', '_').lower()
-
-        # Get current theme as base (DEEP COPY preserves all nested structures)
-        current_theme_key = self.theme_selector_combo.currentData()
-        base_theme_data = self.app_settings.themes.get(current_theme_key, {})
-        theme_data = copy.deepcopy(base_theme_data)
-
-        # Update only the color values from editors (preserve layout params, labels, etc.)
-        if "colors" not in theme_data:
-            theme_data["colors"] = {}
-
-        for color_key, editor in self.color_editors.items():
-            # Only update actual color values, preserve everything else in colors section
-            if color_key in theme_data["colors"] or color_key in self.theme_colors:
-                theme_data["colors"][color_key] = editor.color_input.text()
-
-        # Save panel effect settings at theme root level
-        cs = self.app_settings.current_settings
-        for key in ("panel_fill_dir", "panel_grad_dir", "panel_pattern_style",
-                    "panel_pattern_scale", "panel_effect_type",
-                    "button_style", "progressbar_style", "progressbar_height"):
-            if key in cs:
-                theme_data[key] = cs[key]
-
-        # Update theme metadata
-        theme_data.update({
-            "name": theme_name,
-            "description": f"Custom theme created from {self.theme_selector_combo.currentText()}",
-            "category": "Custom",
-            "author": "User",
-            "version": "1.0"
-        })
-
-        # Collect gadget styles if modified
-        if hasattr(self, '_gadget_modified') and self._gadget_modified:
-            gadget_styles = self._collect_gadget_styles()
-            theme_data["styles"] = gadget_styles
-
-        # Show file dialog
-        themes_dir = str(self.app_settings.themes_dir)
-        os.makedirs(themes_dir, exist_ok=True)
-        default_path = os.path.join(themes_dir, f"{safe_filename}.json")
-
-        file_path, _ = QFileDialog.getSaveFileName(
-            self,
-            "Save Theme As",
-            default_path,
-            "JSON Theme Files (*.json);;All Files (*)"
-        )
-
-        if not file_path:
-            return
-
-        # Ensure .json extension
-        if not file_path.endswith('.json'):
-            file_path += '.json'
-
-        # Save theme file
-        try:
-            with open(file_path, 'w', encoding='utf-8') as f:
-                json.dump(theme_data, f, indent=2, ensure_ascii=False)
-
-            # Extract filename without extension for theme key
-            theme_key = os.path.splitext(os.path.basename(file_path))[0]
-
-            # Update in-memory themes
-            self.app_settings.themes[theme_key] = theme_data
-
-            # Count components for feedback
-            color_count = len(theme_data.get('colors', {}))
-            menu_items = theme_data.get('menus', {}).get('menu_items', {})
-            menu_count = sum(len(items) for items in menu_items.values()) if menu_items else 0
-            button_panels = theme_data.get('button_panels', {})
-            button_count = sum(len(panel) for panel in button_panels.values()) if button_panels else 0
-            font_count = len(theme_data.get('fonts', {}))
-            has_styles = "Yes" if "styles" in theme_data else "No"
-
-            QMessageBox.information(
-                self, "Theme Saved",
-                f"Theme '{theme_name}' saved successfully!\n\n"
-                f"File: {file_path}\n\n"
-                f"Components saved:\n"
-                f"  • Colors section: {color_count} entries\n"
-                f"  • Menu items: {menu_count}\n"
-                f"  • Button panels: {button_count} buttons\n"
-                f"  • Font definitions: {font_count}\n"
-                f"  • Widget styles: {has_styles}"
-            )
-
-        except Exception as e:
-            QMessageBox.warning(
-                self, "Save Failed",
-                f"Failed to save theme '{theme_name}'.\n\nError: {str(e)}"
-            )
-
-    def get_contrast_text_color(self, bg_color: str) -> str: #vers 1
-        """
-        Calculate whether to use black or white text based on background brightness
-        Returns '#000000' for light backgrounds, '#ffffff' for dark backgrounds
-        """
-        # Remove # if present
-        if bg_color.startswith('#'):
-            bg_color = bg_color[1:]
-
-        # Handle 3-digit hex codes
-        if len(bg_color) == 3:
-            bg_color = ''.join([c*2 for c in bg_color])
-
-        # Convert to RGB
-        try:
-            r = int(bg_color[:2], 16)
-            g = int(bg_color[2:4], 16)
-            b = int(bg_color[4:6], 16)
-        except (ValueError, IndexError):
-            return '#000000'  # Fallback to black
-
-        # Calculate relative luminance using WCAG formula
-        def get_luminance_component(c):
-            c = c / 255.0
-            if c <= 0.03928:
-                return c / 12.92
-            else:
-                return ((c + 0.055) / 1.055) ** 2.4
-
-        r_lum = get_luminance_component(r)
-        g_lum = get_luminance_component(g)
-        b_lum = get_luminance_component(b)
-
-        luminance = 0.2126 * r_lum + 0.7152 * g_lum + 0.0722 * b_lum
-
-        # Use white text for dark backgrounds (luminance < 0.5)
-        # Use black text for light backgrounds (luminance >= 0.5)
-        return '#ffffff' if luminance < 0.5 else '#000000'
-
-
-class IconProvider: #vers 2
-    """Provides SVG icons that adapt to theme colors"""
-
-    def __init__(self, parent_widget, app_settings=None):
-        """Initialize with parent widget and optional app_settings for theme access"""
-        self.parent = parent_widget
-        self.app_settings = app_settings or getattr(parent_widget, 'app_settings', None)
-        self._icon_cache = {}
-
-    def _get_icon_color(self): #vers 3
-        """Get appropriate icon color based on current theme - uses theme text color"""
-        if not self.app_settings:
-            return '#000000'
-
-        # Use the theme's primary text color for icons
-        colors = self.app_settings.get_theme_colors()
-        text_color = colors.get('text_primary', '#000000')
-
-        return text_color
-
-    def _svg_to_icon(self, svg_data, size=24, force_refresh=False): #vers 3
-        """Convert SVG data to QIcon with theme color support"""
-        from PyQt6.QtGui import QIcon, QPixmap, QPainter, QColor
-        from PyQt6.QtSvg import QSvgRenderer
-        from PyQt6.QtCore import QByteArray
-
-        # Create cache key
-        cache_key = (svg_data, size, self._get_icon_color())
-
-        # Return cached icon if available and not forcing refresh
-        if not force_refresh and cache_key in self._icon_cache:
-            return self._icon_cache[cache_key]
-
-        try:
-            icon_color = self._get_icon_color()
-
-            # Replace currentColor with determined color
-            svg_str = svg_data.decode('utf-8')
-            svg_str = svg_str.replace('currentColor', icon_color)
-            svg_data = svg_str.encode('utf-8')
-
-            renderer = QSvgRenderer(QByteArray(svg_data))
-            pixmap = QPixmap(size, size)
-            pixmap.fill(QColor(0, 0, 0, 0))  # Transparent background
-
-            painter = QPainter(pixmap)
-            renderer.render(painter)
-            painter.end()
-
-            icon = QIcon(pixmap)
-            self._icon_cache[cache_key] = icon
-            return icon
-        except Exception as e:
-            print(f"Error creating icon: {e}")
-            return QIcon()
-
-    def clear_cache(self): #vers 1
-        """Clear icon cache to force regeneration with new theme colors"""
-        self._icon_cache.clear()
-
-    def restore_icon(self): #vers 1
-        """Restore - Two overlapping squares"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <rect x="7" y="7" width="10" height="10"
-                stroke="currentColor" stroke-width="2"
-                fill="none" rx="2"/>
-            <path d="M11 5h6a2 2 0 012 2v6"
-                stroke="currentColor" stroke-width="2"
-                fill="none" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def minimize_icon(self): #vers 1
-        """Minimize - Horizontal line"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <line x1="5" y1="12" x2="19" y2="12"
-                stroke="currentColor" stroke-width="2"
-                stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def maximize_icon(self): #vers 1
-        """Maximize - Square"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <rect x="5" y="5" width="14" height="14"
-                stroke="currentColor" stroke-width="2"
-                fill="none" rx="2"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def close_icon(self): #vers 1
-        """Close - X icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <line x1="6" y1="6" x2="18" y2="18"
-                stroke="currentColor" stroke-width="2"
-                stroke-linecap="round"/>
-            <line x1="18" y1="6" x2="6" y2="18"
-                stroke="currentColor" stroke-width="2"
-                stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    # File Operation Icons
-
-    def folder_icon(self): #vers 1
-        """Open - Folder icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M3 7v10a2 2 0 002 2h14a2 2 0 002-2V9a2 2 0 00-2-2h-7l-2-2H5a2 2 0 00-2 2z"
-                stroke="currentColor" stroke-width="2" stroke-linejoin="round" fill="none"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def save_icon(self): #vers 1
-        """Save - Floppy disk icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M19 21H5a2 2 0 01-2-2V5a2 2 0 012-2h11l5 5v11a2 2 0 01-2 2z"
-                stroke="currentColor" stroke-width="2" fill="none"/>
-            <path d="M17 21v-8H7v8M7 3v5h8" stroke="currentColor" stroke-width="2"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def import_icon(self): #vers 1
-        """Import - Download arrow"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-            <polyline points="7 10 12 15 17 10"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-            <line x1="12" y1="15" x2="12" y2="3"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def export_icon(self): #vers 1
-        """Export - Upload arrow"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M21 15v4a2 2 0 01-2 2H5a2 2 0 01-2-2v-4"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-            <polyline points="17 8 12 3 7 8"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-            <line x1="12" y1="3" x2="12" y2="15"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    # Edit Icons
-
-    def add_icon(self): #vers 1
-        """Add - Plus icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <line x1="12" y1="5" x2="12" y2="19"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-            <line x1="5" y1="12" x2="19" y2="12"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def delete_icon(self): #vers 1
-        """Delete - Trash icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <polyline points="3 6 5 6 21 6"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-            <path d="M19 6v14a2 2 0 01-2 2H7a2 2 0 01-2-2V6m3 0V4a2 2 0 012-2h4a2 2 0 012 2v2"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def edit_icon(self): #vers 1
-        """Edit - Pencil icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M17 3a2.83 2.83 0 114 4L7.5 20.5 2 22l1.5-5.5L17 3z"
-                stroke="currentColor" stroke-width="2" fill="none"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def copy_icon(self): #vers 1
-        """Copy icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <rect x="9" y="9" width="13" height="13" rx="2"
-                stroke="currentColor" stroke-width="2" fill="none"/>
-            <path d="M5 15H4a2 2 0 01-2-2V4a2 2 0 012-2h9a2 2 0 012 2v1"
-                stroke="currentColor" stroke-width="2"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    # View Icons
-
-    def view_icon(self): #vers 1
-        """View - Eye icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M12,9A3,3 0 0,0 9,12A3,3 0 0,0 12,15A3,3 0 0,0 15,12A3,3 0 0,0 12,9
-                M12,17A5,5 0 0,1 7,12A5,5 0 0,1 12,7A5,5 0 0,1 17,12A5,5 0 0,1 12,17
-                M12,4.5C7,4.5 2.73,7.61 1,12C2.73,16.39 7,19.5 12,19.5
-                C17,19.5 21.27,16.39 23,12C21.27,7.61 17,4.5 12,4.5Z"
-                fill="currentColor"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def settings_icon(self): #vers 1
-        """Settings - Gear icon"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="3" stroke="currentColor" stroke-width="2" fill="none"/>
-            <path d="M12 2v2M12 20v2M2 12h2M20 12h2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"
-                stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def info_icon(self): #vers 1
-        """Info - Circle with i"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <circle cx="12" cy="12" r="9" stroke="currentColor" stroke-width="2" fill="none"/>
-            <path d="M12 11v6M12 8v.5" stroke="currentColor" stroke-width="2" stroke-linecap="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def filter_icon(self): #vers 1
-        """Filter - Sliders icon"""
-        svg_data = b'''<svg viewBox="0 0 20 20">
-            <circle cx="6" cy="4" r="2" fill="currentColor"/>
-            <rect x="5" y="8" width="2" height="8" fill="currentColor"/>
-            <circle cx="14" cy="12" r="2" fill="currentColor"/>
-            <rect x="13" y="4" width="2" height="6" fill="currentColor"/>
-            <circle cx="10" cy="8" r="2" fill="currentColor"/>
-            <rect x="9" y="12" width="2" height="4" fill="currentColor"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    # Utility Icons
-
-    def undo_icon(self): #vers 1
-        """Undo - Curved arrow"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M3 7v6h6M3 13a9 9 0 1018 0 9 9 0 00-18 0z"
-                stroke="currentColor" stroke-width="2" fill="none"
-                stroke-linecap="round" stroke-linejoin="round"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-    def refresh_icon(self): #vers 1
-        """Refresh - Circular arrow"""
-        svg_data = b'''<svg viewBox="0 0 24 24">
-            <path d="M16 10A6 6 0 1 1 4 10M4 10l3-3m-3 3l3 3"
-                stroke="currentColor" stroke-width="2"
-                stroke-linecap="round" fill="none"/>
-        </svg>'''
-        return self._svg_to_icon(svg_data, size=20)
-
-
-"""
-# In your main window __init__:
-from apps.utils.app_settings_system import IconProvider
-
-self.icons = IconProvider(self)
-
-# Then use icons like:
-open_btn.setIcon(self.icons.folder_icon())
-save_btn.setIcon(self.icons.save_icon())
-import_btn.setIcon(self.icons.import_icon())
-export_btn.setIcon(self.icons.export_icon())
-settings_btn.setIcon(self.icons.settings_icon())
-"""
-
-def rgb_to_hsl(hex_color): #vers 1
-    """Convert hex color to HSL"""
-    hex_color = hex_color.lstrip('#')
-    if len(hex_color) == 3:
-        hex_color = ''.join([c*2 for c in hex_color])
-
-    r, g, b = [int(hex_color[i:i+2], 16) / 255.0 for i in (0, 2, 4)]
-
-    max_c = max(r, g, b)
-    min_c = min(r, g, b)
-    l = (max_c + min_c) / 2.0
-
-    if max_c == min_c:
-        h = s = 0.0
-    else:
-        d = max_c - min_c
-        s = d / (2.0 - max_c - min_c) if l > 0.5 else d / (max_c + min_c)
-
-        if max_c == r:
-            h = (g - b) / d + (6 if g < b else 0)
-        elif max_c == g:
-            h = (b - r) / d + 2
-        else:
-            h = (r - g) / d + 4
-        h /= 6.0
-
-    return int(h * 360), int(s * 100), int(l * 100)
-
-
-def hsl_to_rgb(h, s, l): #vers 1
-    """Convert HSL to hex color"""
-    h = h / 360.0
-    s = s / 100.0
-    l = l / 100.0
-
-    def hue_to_rgb(p, q, t):
-        if t < 0:
-            t += 1
-        if t > 1:
-            t -= 1
-        if t < 1/6:
-            return p + (q - p) * 6 * t
-        if t < 1/2:
-            return q
-        if t < 2/3:
-            return p + (q - p) * (2/3 - t) * 6
-        return p
-
-    if s == 0:
-        r = g = b = l
-    else:
-        q = l * (1 + s) if l < 0.5 else l + s - l * s
-        p = 2 * l - q
-        r = hue_to_rgb(p, q, h + 1/3)
-        g = hue_to_rgb(p, q, h)
-        b = hue_to_rgb(p, q, h - 1/3)
-
-    return f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}"
-
-
-def _create_debug_tab(self):
-    """Create debug settings tab"""
-    widget = QWidget()
-    layout = QVBoxLayout(widget)
-
-    # Debug Mode Group
-    debug_group = QGroupBox("🐛 Debug Mode")
-    debug_layout = QVBoxLayout(debug_group)
-
-    self.debug_enabled_check = QCheckBox("Enable debug mode")
-    self.debug_enabled_check.setChecked(self.app_settings.current_settings.get('debug_mode', False))
-    self.debug_enabled_check.setToolTip("Enable detailed debug logging throughout the application")
-    debug_layout.addWidget(self.debug_enabled_check)
-
-    # Debug Level
-    level_layout = QHBoxLayout()
-    level_layout.addWidget(QLabel("Debug Level:"))
-    self.debug_level_combo = QComboBox()
-    self.debug_level_combo.addItems(["ERROR", "WARNING", "INFO", "DEBUG", "VERBOSE"])
-    self.debug_level_combo.setCurrentText(self.app_settings.current_settings.get('debug_level', 'INFO'))
-    self.debug_level_combo.setToolTip("Set the verbosity level for debug output")
-    level_layout.addWidget(self.debug_level_combo)
-    level_layout.addStretch()
-    debug_layout.addLayout(level_layout)
-
-    layout.addWidget(debug_group)
-
-    # Debug Categories Group
-    categories_group = QGroupBox("Debug Categories")
-    categories_layout = QGridLayout(categories_group)
-
-    self.debug_categories = {}
-    default_categories = [
-        ('IMG_LOADING', 'IMG file loading and parsing'),
-        ('TABLE_POPULATION', 'Table display and entry population'),
-        ('BUTTON_ACTIONS', 'Button clicks and UI actions'),
-        ('FILE_OPERATIONS', 'File read/write operations'),
-        ('FILTERING', 'Table filtering and search'),
-        ('SIGNAL_SYSTEM', 'Unified signal system')
-    ]
-
-    enabled_categories = self.app_settings.current_settings.get('debug_categories', [cat[0] for cat in default_categories])
-
-    for i, (category, description) in enumerate(default_categories):
-        checkbox = QCheckBox(category.replace('_', ' ').title())
-        checkbox.setChecked(category in enabled_categories)
-        checkbox.setToolTip(description)
-        self.debug_categories[category] = checkbox
-
-        row = i // 2
-        col = i % 2
-        categories_layout.addWidget(checkbox, row, col)
-
-    layout.addWidget(categories_group)
-
-    # Debug Actions Group
-    actions_group = QGroupBox("Debug Actions")
-    actions_layout = QVBoxLayout(actions_group)
-
-    # Quick debug buttons
-    buttons_layout = QHBoxLayout()
-
-    test_debug_btn = QPushButton("Test Debug")
-    test_debug_btn.setToolTip("Send a test debug message")
-    test_debug_btn.clicked.connect(self._test_debug_output)
-    buttons_layout.addWidget(test_debug_btn)
-
-    debug_img_btn = QPushButton("Debug IMG")
-    debug_img_btn.setToolTip("Debug current IMG file (if loaded)")
-    debug_img_btn.clicked.connect(self._debug_current_img)
-    buttons_layout.addWidget(debug_img_btn)
-
-    clear_log_btn = QPushButton("Clear Log")
-    clear_log_btn.setToolTip("Clear the activity log")
-    clear_log_btn.clicked.connect(self._clear_debug_log)
-    buttons_layout.addWidget(clear_log_btn)
-
-    actions_layout.addLayout(buttons_layout)
-    layout.addWidget(actions_group)
-    layout.addStretch()
-
-    return widget
-
-def _test_debug_output(self):
-    """Test debug output"""
-    if hasattr(self.parent(), 'log_message'):
-        self.parent().log_message("Debug test message - debug system working!")
-        self.parent().log_message(f"[DEBUG-TEST] Debug enabled: {self.debug_enabled_check.isChecked()}")
-        self.parent().log_message(f"[DEBUG-TEST] Debug level: {self.debug_level_combo.currentText()}")
-
-        enabled_categories = [cat for cat, cb in self.debug_categories.items() if cb.isChecked()]
-        self.parent().log_message(f"[DEBUG-TEST] Active categories: {', '.join(enabled_categories)}")
-    else:
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Debug Test", "Debug test completed!\nCheck the activity log for output.")
-
-def _debug_current_img(self):
-    """Debug current IMG file"""
-    if hasattr(self.parent(), 'current_img') and self.parent().current_img:
-        img = self.parent().current_img
-        self.parent().log_message(f"[DEBUG-IMG] Current IMG: {img.file_path}")
-        self.parent().log_message(f"[DEBUG-IMG] Entries: {len(img.entries)}")
-
-        # Count file types
-        file_types = {}
-        for entry in img.entries:
-            ext = entry.name.split('.')[-1].upper() if '.' in entry.name else "NO_EXT"
-            file_types[ext] = file_types.get(ext, 0) + 1
-
-        self.parent().log_message(f"[DEBUG-IMG] File types found:")
-        for ext, count in sorted(file_types.items()):
-            self.parent().log_message(f"[DEBUG-IMG]   {ext}: {count} files")
-
-        # Check table rows
-        if hasattr(self.parent(), 'gui_layout') and hasattr(self.parent().gui_layout, 'table'):
-            table = self.parent().gui_layout.table
-            table_rows = table.rowCount()
-            hidden_rows = sum(1 for row in range(table_rows) if table.isRowHidden(row))
-            self.parent().log_message(f"[DEBUG-IMG] Table: {table_rows} rows, {hidden_rows} hidden")
-
-    elif hasattr(self.parent(), 'log_message'):
-        self.parent().log_message("[DEBUG-IMG] No IMG file currently loaded")
-    else:
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Debug IMG", "No IMG file loaded or no debug function available.")
-
-def _clear_debug_log(self):
-    """Clear the activity log"""
-    if hasattr(self.parent(), 'gui_layout') and hasattr(self.parent().gui_layout, 'log'):
-        self.parent().gui_layout.log.clear()
-        self.parent().log_message("Debug log cleared")
-    else:
-        from PyQt6.QtWidgets import QMessageBox
-        QMessageBox.information(self, "Clear Log", "Activity log cleared (if available).")
 
 def apply_theme_to_app(app, app_settings): #vers 2
     """Apply theme to entire application — force repaint all widgets."""
@@ -10598,6 +4882,8 @@ def rgb_to_hsl(hex_color): #vers 1
 # Clean main function for testing only
 if __name__ == "__main__":
     import sys
+    if sys.platform.startswith('linux'):   # xcb: docks re-dock (Wayland cannot)
+        os.environ['QT_QPA_PLATFORM'] = 'xcb'
     from PyQt6.QtWidgets import QApplication, QMainWindow
 
     app = QApplication(sys.argv)
@@ -10619,6 +4905,3 @@ if __name__ == "__main__":
         print("Settings applied")
 
     sys.exit(0)
-
-    def _debug_current_img(self, *a, **kw): pass
-    def _test_debug_output(self, *a, **kw): pass
