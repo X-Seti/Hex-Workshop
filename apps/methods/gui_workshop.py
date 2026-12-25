@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-# apps/methods/gui_workshop.py - Version: 4
+#this belongs in apps/methods/gui_workshop.py - Version: 22
 # X-Seti - Apr 2026 - IMG Factory 1.6
 # GUIWorkshop — the ONE shared base class for all workshop tools.
 #
@@ -9,8 +9,8 @@
 # (a small subclass that sets the layout flags below or overrides methods).
 #
 # ┌┐
-# │ SECTION 1 │ GUI Core — imports, WorkshopSettings, _CornerOverlay│
-# │ SECTION 2 │ Toolbar — Menu, Settings UI, Info [i], Cog [⚙]     │
+# │ SECTION 1 │ GUI Core — imports, WorkshopSettings                │
+# │ SECTION 2 │ Toolbar — Menu, Settings UI, Info [i], Cog         │
 # │ SECTION 3 │ Layout  — setup_ui, left, centre, right, statusbar  │
 # │ SECTION 4 │ Logic   — stubs to override in your subclass        │
 # └┘
@@ -37,10 +37,15 @@ from PyQt6.QtGui import (
     QShortcut, QPolygon
 )
 from PyQt6.QtCore import Qt, QSize, QPoint, pyqtSignal
+from apps.methods.img_factory_settings import get_user_config_dir
+from apps.methods.dock_panels import DockPanelsMixin
+from apps.methods.statusbar_func import register_statusbar, set_statusbar_shown, statusbar_shown
+from apps.methods.titlebar_func import TitlebarMixin
+from apps.methods.corner_handles import paint_corner_handles
 
 
 # SECTION 1 — GUI Core
-# Imports, optional deps, WorkshopSettings, _CornerOverlay
+# Imports, optional deps, WorkshopSettings
 
 APPSETTINGS_AVAILABLE = False
 try:
@@ -94,12 +99,15 @@ class WorkshopSettings:
         "menu_bar_height":         22,
         "menu_dropdown_font_size": 9,
         # Status bar
-        "show_statusbar":          True,
         # Fonts
-        "font_title_family":  "Arial",        "font_title_size":   14,
-        "font_panel_family":  "Arial",        "font_panel_size":   10,
-        "font_button_family": "Arial",        "font_button_size":  10,
+        "font_title_family":  "PT Sans Narrow", "font_title_size":   14,
+        "font_panel_family":  "PT Sans Narrow", "font_panel_size":   10,
+        "font_button_family": "PT Sans Narrow", "font_button_size":  10,
+        "font_body_family":   "PT Sans Narrow", "font_body_size":    10,
+        "font_tab_family":    "PT Sans Narrow", "font_tab_size":     10,
+        "use_global_fonts":   True,
         "font_info_family":   "Courier New",  "font_info_size":     9,
+        "fonts_set":          0,                # 1: compact fonts applied once
         # Display
         "button_display_mode": "both",         # "both"|"icons"|"text"
         "sidebar_width":       82,
@@ -107,8 +115,10 @@ class WorkshopSettings:
         "recent_files": [],
     }
 
-    def __init__(self, config_key: str = "gui_workshop"):
-        cfg = Path.home() / ".config" / "imgfactory"
+    def __init__(self, config_key: str = "gui_workshop", extra_defaults=None): #vers 2
+        """extra_defaults: the workshop's own keys (only known keys are saved)."""
+        self.DEFAULTS = {**WorkshopSettings.DEFAULTS, **(extra_defaults or {})}
+        cfg = get_user_config_dir()
         cfg.mkdir(parents=True, exist_ok=True)
         self._path = cfg / f"{config_key}.json"
         self._data = dict(self.DEFAULTS)
@@ -146,241 +156,54 @@ class WorkshopSettings:
                 if Path(p).exists()]
 
 
-# _CornerOverlay
-
-class _CornerOverlay(QWidget):
-    """Transparent overlay that draws accent-coloured resize triangles.
-    Shared by all GUIWorkshop subclasses — do not modify.
-    """
-    SIZE = 20
-
-    def __init__(self, parent):
-        super().__init__(parent)
-        for attr in [Qt.WidgetAttribute.WA_TransparentForMouseEvents,
-                     Qt.WidgetAttribute.WA_NoSystemBackground,
-                     Qt.WidgetAttribute.WA_TranslucentBackground,
-                     Qt.WidgetAttribute.WA_AlwaysStackOnTop]:
-            self.setAttribute(attr, True)
-        self.setWindowFlags(Qt.WindowType.Widget)
-        self._hover_corner = None
-        self._app_settings = getattr(parent, "app_settings", None)
-        self.setGeometry(0, 0, parent.width(), parent.height())
-        self._update_mask()
 
 
-    def _get_ui_color(self, key): #vers 1
-        """Return theme-aware QColor. No hardcoded colors - everything via app_settings."""
-        from PyQt6.QtGui import QColor
-        try:
-            app_settings = getattr(self, 'app_settings', None) or \
-                getattr(getattr(self, 'main_window', None), 'app_settings', None)
-            if app_settings and hasattr(app_settings, 'get_ui_color'):
-                return app_settings.get_ui_color(key)
-        except Exception:
-            pass
-        pal = self.palette()
-        if key == 'viewport_bg':
-            return pal.color(pal.ColorRole.Base)
-        if key == 'viewport_text':
-            return pal.color(pal.ColorRole.PlaceholderText)
-        if key == 'border':
-            return pal.color(pal.ColorRole.Mid)
-        return pal.color(pal.ColorRole.WindowText)
-
-    def _update_mask(self):
-        from PyQt6.QtGui import QRegion
-        s = self.SIZE; w, h = self.width(), self.height()
-        region = QRegion()
-        for pts in [
-            [QPoint(0,0),   QPoint(s,0),   QPoint(0,s)],
-            [QPoint(w,0),   QPoint(w-s,0), QPoint(w,s)],
-            [QPoint(0,h),   QPoint(s,h),   QPoint(0,h-s)],
-            [QPoint(w,h),   QPoint(w-s,h), QPoint(w,h-s)],
-        ]:
-            region = region.united(QRegion(QPolygon(pts)))
-        self.setMask(region)
-
-    def update_state(self, hover_corner, app_settings):
-        self._hover_corner = hover_corner
-        self._app_settings = app_settings
-        self.update()
-
-    def setGeometry(self, *a):
-        super().setGeometry(*a); self._update_mask()
-
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev); self._update_mask()
-
-    def paintEvent(self, ev):
-        s = self.SIZE
-        try:
-            accent = QColor(
-                self._app_settings.get_theme_colors()
-                    .get("accent_primary", "#4682FF"))
-        except Exception:
-            accent = self._get_ui_color('accent_primary') if hasattr(self,'_get_ui_color') else QColor(70,130,255)
-        accent.setAlpha(200)
-        hc = QColor(accent); hc.setAlpha(255)
-        w, h = self.width(), self.height()
-        corners = {
-            "top-left":     [(0,0),   (s,0),   (0,s)],
-            "top-right":    [(w,0),   (w-s,0), (w,s)],
-            "bottom-left":  [(0,h),   (s,h),   (0,h-s)],
-            "bottom-right": [(w,h),   (w-s,h), (w,h-s)],
-        }
-        p = QPainter(self)
-        for name, pts in corners.items():
-            p.setBrush(hc if name == self._hover_corner else accent)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.drawPolygon(QPolygon([QPoint(x, y) for x, y in pts]))
-        p.end()
-
-
-
-# SECTION 2 — Toolbar: Menu, Settings UI, Info [i], Cog [⚙]
+# SECTION 2 — Toolbar: Menu, Settings UI, Info [i], Cog
 #
 # Need state before setup_ui()? set  self._defer_setup_ui = True  before
 # super().__init__() and call self.setup_ui() yourself when ready.
 #
 # Toolbar layout (left → right):
 #   [Menu] [Settings]  <stretch>  <Title>  <stretch>
-#   [Open] [Save] [Export] [Import]  [Undo]  [ℹ]  [⚙]  [_] [⬜] [✕]
+#   [Open] [Save] [Export] [Import]  [Undo]  [Info]  [Cog]  [_] [Max] [Close]
 #
 # [Menu]     → _on_menu_btn_clicked → _show_dropdown_menu (or toggle topbar)
 # [Settings] → _show_workshop_settings (Fonts / Display / Menu / About tabs)
-# [ℹ  Info]  → _show_about (reads App_author, App_year, App_description)
-# [⚙  Cog]  → _launch_theme_settings (global AppSettings SettingsDialog)
-# [_ ⬜ ✕]  → minimize / maximize / close  (standalone only)
+# [Info]  → _show_about (reads App_author, App_year, App_description)
+# [Cog]  → _launch_theme_settings (global AppSettings SettingsDialog)
+# [D] dock, [_ Max Close] minimize / maximize / close (methods/titlebar_func.py)
 
 
-class _ToolbarMixin:
-    """Toolbar + Settings dialog + theme methods.
+class _ToolbarMixin(TitlebarMixin):
+    """Titlebar hooks + Settings dialog + theme methods.
     Mixed into GUIWorkshop — not used standalone.
     """
 
-    # Toolbar creation
+    TITLEBAR_DOCKED_VISIBLE = False     # docked: IMG Factory tab bar is used
 
-    def _create_toolbar(self):
-        self.toolbar = QFrame()
-        self.toolbar.setFrameStyle(QFrame.Shape.StyledPanel)
-        self.toolbar.setFixedHeight(self.toolbarheight)
-        self.toolbar.setObjectName("titlebar")
-        self.toolbar.installEventFilter(self)
-        self.toolbar.setMouseTracking(True)
-        self.titlebar = self.toolbar   # alias for drag detection
+    def _menu_btn_popup(self): #vers 1
+        """Dropdown style drops down; top bar style toggles the bar."""
+        return self.WS.get("menu_style", "dropdown") == "dropdown"
 
-        lo = QHBoxLayout(self.toolbar)
-        lo.setContentsMargins(5, 4, 5, 4)
-        lo.setSpacing(4)
-        ic = self._get_icon_color()
-
-        # Helper: create a fixed-size icon button
-        def _ibtn(icon_fn, tip, slot):
-            b = QPushButton()
-            try:
-                b.setIcon(getattr(SVGIconFactory, icon_fn)(20, ic))
-                b.setIconSize(QSize(20, 20))
-            except Exception:
-                pass
-            b.setFixedSize(35, 35)
-            b.setToolTip(tip)
-            b.clicked.connect(slot)
-            return b
-
-        # Left: [Menu] [Settings]
-        self.menu_btn = QPushButton("Menu")
-        self.menu_btn.setFont(self.button_font)
-        self.menu_btn.setMinimumHeight(28)
-        self.menu_btn.setMaximumHeight(35)
-        self.menu_btn.setToolTip(
-            "Show menu (dropdown or top bar — set in Settings)")
-        self.menu_btn.clicked.connect(self._on_menu_btn_clicked)
-        lo.addWidget(self.menu_btn)
-
-        self.settings_btn = QPushButton()
-        try:
-            self.settings_btn.setIcon(SVGIconFactory.settings_icon(20, ic))
-            self.settings_btn.setIconSize(QSize(20, 20))
-        except Exception:
-            pass
-        self.settings_btn.setText(" Settings")
-        self.settings_btn.setFont(self.button_font)
-        self.settings_btn.setMinimumHeight(28)
-        self.settings_btn.setMaximumHeight(35)
-        self.settings_btn.setToolTip(
-            "Workshop settings — Fonts, Display, Menu, About")
-        self.settings_btn.clicked.connect(self._show_workshop_settings)
-        lo.addWidget(self.settings_btn)
-
-        lo.addSpacing(4)
-        lo.addStretch()
-
-        # Centre: title
-        self.title_label = QLabel(self.App_name)
-        self.title_label.setFont(self.title_font)
-        self.title_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.title_label.setObjectName("title_label")
-        lo.addWidget(self.title_label)
-
-        lo.addStretch()
-        lo.addSpacing(4)
-
-        #  Right: action buttons
-        self.open_btn   = _ibtn("open_icon",   "Open  Ctrl+O",  self._open_file)
-        self.save_btn   = _ibtn("save_icon",   "Save  Ctrl+S",  self._save_file)
+    def _titlebar_actions(self, lo): #vers 1
+        """Open / Save / Convert / Export / Import / Undo icon buttons."""
+        self.open_btn   = self._tb_button("open_icon",   "", "Open  Ctrl+O",  self._open_file)
+        self.save_btn   = self._tb_button("save_icon",   "", "Save  Ctrl+S",  self._save_file)
         self.convert_btn = None
         if self.TOOLBAR_CONVERT:
-            self.convert_btn = _ibtn("convert_icon", "Convert format",
-                                     self._convert_dialog)
+            self.convert_btn = self._tb_button("convert_icon", "", "Convert format",
+                                               self._convert_dialog)
             self.convert_btn.setEnabled(False)   # enabled after file load
-        self.export_btn = _ibtn("export_icon", "Export",        self._export_file)
-        self.import_btn = _ibtn("import_icon", "Import",        self._import_file)
+        self.export_btn = self._tb_button("export_icon", "", "Export", self._export_file)
+        self.import_btn = self._tb_button("import_icon", "", "Import", self._import_file)
         self.save_btn.setEnabled(False)
         for b in (self.open_btn, self.save_btn, self.convert_btn,
                   self.export_btn, self.import_btn):
             if b is not None:
                 lo.addWidget(b)
-
         lo.addSpacing(6)
-
-        self.undo_btn = _ibtn("undo_icon", "Undo  Ctrl+Z", self._undo)
+        self.undo_btn = self._tb_button("undo_icon", "", "Undo  Ctrl+Z", self._undo)
         lo.addWidget(self.undo_btn)
-
-        lo.addSpacing(4)
-
-        # [ℹ] Info — About this workshop
-        self.info_btn = _ibtn("info_icon", "About / Info", self._show_about)
-        lo.addWidget(self.info_btn)
-
-        # [⚙] Cog — Global AppSettings theme dialog
-        self.properties_btn = _ibtn(
-            "properties_icon",
-            "Global Theme Settings  (AppSettings)",
-            self._launch_theme_settings)
-        lo.addWidget(self.properties_btn)
-
-        lo.addSpacing(4)
-
-        # [_] [⬜] [✕] — Window controls (standalone only)
-        if self.standalone_mode:
-            self.minimize_btn = _ibtn("minimize_icon", "Minimise",
-                                      self.showMinimized)
-            self.maximize_btn = _ibtn("maximize_icon", "Maximise / Restore",
-                                      self._toggle_maximize)
-            self.close_btn    = _ibtn("close_icon",    "Close",
-                                      self.close)
-            for b in (self.minimize_btn, self.maximize_btn, self.close_btn):
-                lo.addWidget(b)
-        else:
-            self.dock_btn = QPushButton("D")
-            self.dock_btn.setFixedSize(35, 35)
-            self.dock_btn.setToolTip("Dock / Undock")
-            self.dock_btn.clicked.connect(self.toggle_dock_mode)
-            lo.addWidget(self.dock_btn)
-
-        self.toolbar.setVisible(self.standalone_mode)
-
-        return self.toolbar
 
     # Menu button handler
 
@@ -405,10 +228,10 @@ class _ToolbarMixin:
     def _show_popup_menu(self):   # compat alias
         self._show_dropdown_menu()
 
-    #  [ℹ] Info — About dialog
+    #  [Info] — About dialog
 
-    def _show_about(self):
-        """[ℹ] button — show About / Info for this workshop."""
+    def _show_about(self): #vers 1
+        """[Info] button — show About / Info for this workshop."""
         author = getattr(self, "App_author",      __author__)
         year   = getattr(self, "App_year",        __year__)
         desc   = getattr(self, "App_description", "")
@@ -418,10 +241,10 @@ class _ToolbarMixin:
             + f"Copyright \u00a9 {year}  {author}\n"
               f"Part of IMG Factory 1.6 — a GTA modding toolkit.")
 
-    #  [⚙] Cog — Global AppSettings theme dialog
+    #  [Cog] — Global AppSettings theme dialog
 
-    def _launch_theme_settings(self):
-        """[⚙] Cog — opens the global AppSettings / SettingsDialog.
+    def _launch_theme_settings(self): #vers 1
+        """[Cog] — opens the global AppSettings / SettingsDialog.
         Identical pattern to radar_workshop._launch_theme_settings.
         """
         try:
@@ -442,9 +265,13 @@ class _ToolbarMixin:
 
     #  [Settings] — Workshop-local settings dialog
 
-    def _show_workshop_settings(self):
+    def _extra_settings_tab(self, tabs): #vers 1
+        """Override: add a workshop's own tab to Settings; return a callable run on OK (or None)."""
+        return None
+
+    def _show_workshop_settings(self): #vers 7
         """[Settings] button — workshop-local settings.
-        Tabs: Fonts / Display / Menu / About
+        Tabs: Fonts / Display / Menu / About / Keys & Mouse
         Reads/writes WorkshopSettings (per-app JSON).
         """
         dlg = QDialog(self)
@@ -481,8 +308,33 @@ class _ToolbarMixin:
             "font_panel_family",  "font_panel_size",  "Arial",       10)
         fc_btn, sc_btn = _font_row("Button Font",
             "font_button_family", "font_button_size", "Arial",       10)
+        fc_body, sc_body = _font_row("Lists, Fields and Labels Font",
+            "font_body_family",   "font_body_size",   "PT Sans Narrow", 10)
         fc_inf, sc_inf = _font_row("Info Bar Font",
             "font_info_family",   "font_info_size",   "Courier New",  9)
+        fc_tab, sc_tab = _font_row("Tab Font",
+            "font_tab_family",    "font_tab_size",    "PT Sans Narrow", 10)
+        glob_cb = QCheckBox("Use global fonts (App Settings > Fonts)")
+        glob_cb.setToolTip("Untick to give this workshop its own fonts below")
+        glob_cb.setChecked(ws.get("use_global_fonts", True))
+        rows = (fc_tit, sc_tit, fc_pan, sc_pan, fc_btn, sc_btn, fc_body, sc_body, fc_inf, sc_inf, fc_tab, sc_tab)
+        glob_cb.toggled.connect(lambda on: [w.setEnabled(not on) for w in rows])
+        for w in rows:
+            w.setEnabled(not glob_cb.isChecked())
+        fl.insertWidget(0, glob_cb)
+        from apps.methods.app_fonts import workshop_font_names
+        set_grp = QGroupBox("Compact font for everything (bundled)"); set_row = QHBoxLayout(set_grp)
+        set_cb = QComboBox()
+        set_cb.addItems(workshop_font_names())
+        set_btn = QPushButton("Use for all")
+        set_btn.setToolTip("Title, panel, button and list fonts set to this font")
+        set_btn.clicked.connect(lambda: [__import__("apps.methods.app_fonts", fromlist=["x"])
+                                         .set_workshop_font_family(set_cb.currentText())] + [fc.setCurrentFont(__import__("PyQt6.QtGui", fromlist=["QFont"])
+                                                           .QFont(set_cb.currentText()))
+                                         for fc in (fc_tit, fc_pan, fc_btn, fc_body, fc_tab)])
+        set_row.addWidget(set_cb, 1)
+        set_row.addWidget(set_btn)
+        fl.insertWidget(1, set_grp)
         fl.addStretch()
         tabs.addTab(ft, "Fonts")
 
@@ -501,7 +353,7 @@ class _ToolbarMixin:
 
         sb_grp = QGroupBox("Status Bar"); sb_lo = QVBoxLayout(sb_grp)
         sb_chk = QCheckBox("Show status bar at bottom")
-        sb_chk.setChecked(bool(ws.get("show_statusbar", True)))
+        sb_chk.setChecked(statusbar_shown(self))               # workshop_ui.json (statusbar_func)
         sb_lo.addWidget(sb_chk)
         dl.addWidget(sb_grp)
 
@@ -522,7 +374,7 @@ class _ToolbarMixin:
 
         ms_grp = QGroupBox("Menu Style"); ms_lo = QVBoxLayout(ms_grp)
         ms_cb  = QComboBox()
-        ms_cb.addItems(["Dropdown  ☰  (default)", "Top menu bar"])
+        ms_cb.addItems(["Dropdown (default)", "Top menu bar"])
         ms_cb.setCurrentIndex(
             0 if ws.get("menu_style","dropdown") == "dropdown" else 1)
         ms_lo.addWidget(ms_cb)
@@ -560,6 +412,11 @@ class _ToolbarMixin:
         tabs.addTab(at, "About")
 
         #  Dialog buttons
+        from apps.methods.ui_sizes import add_sizes_tab       # own sizes or global
+        add_sizes_tab(self, tabs)
+        from apps.methods.input_bindings_dialog import add_bindings_tab
+        bindings_save = add_bindings_tab(self, tabs)          # buttons/<tool>.json
+        extra_apply = self._extra_settings_tab(tabs)          # subclass tab, applied on OK
         lo.addWidget(tabs)
         btns = QDialogButtonBox(
             QDialogButtonBox.StandardButton.Ok |
@@ -578,22 +435,28 @@ class _ToolbarMixin:
         ws.set("font_panel_size",          sc_pan.value())
         ws.set("font_button_family",       fc_btn.currentFont().family())
         ws.set("font_button_size",         sc_btn.value())
+        ws.set("font_body_family",         fc_body.currentFont().family())
+        ws.set("font_body_size",           sc_body.value())
         ws.set("font_info_family",         fc_inf.currentFont().family())
         ws.set("font_info_size",           sc_inf.value())
+        ws.set("font_tab_family",          fc_tab.currentFont().family())
+        ws.set("font_tab_size",            sc_tab.value())
+        ws.set("use_global_fonts",         glob_cb.isChecked())
         ws.set("button_display_mode",      ["both","icons","text"][bm_cb.currentIndex()])
-        ws.set("show_statusbar",           sb_chk.isChecked())
         ws.set("sidebar_width",            sw_spin.value())
         ws.set("menu_style",               "dropdown" if ms_cb.currentIndex()==0 else "topbar")
         ws.set("menu_dropdown_font_size",  mf_dd.value())
         ws.set("menu_bar_height",          mf_bh.value())
+        if extra_apply is not None:
+            extra_apply()
+        bindings_save()
         ws.save()
 
         # Live-apply without restart where possible
-        self._load_fonts_from_settings()
+        self._apply_theme()                              # fonts re-read, tab / table / menu QSS
         if hasattr(self, "title_label"):
             self.title_label.setFont(self.title_font)
-        if hasattr(self, "_status_widget"):
-            self._status_widget.setVisible(ws.get("show_statusbar", True))
+        set_statusbar_shown(self, sb_chk.isChecked())
         if hasattr(self, "_sidebar_frame"):
             self._sidebar_frame.setFixedWidth(ws.get("sidebar_width", 82))
         self._set_status("Settings saved.")
@@ -621,45 +484,30 @@ class _ToolbarMixin:
                 pass
         return "#4682FF"
 
-    def _apply_theme(self):
-        """Apply QSS from AppSettings."""
+    def _apply_theme(self): #vers 3
+        """Apply QSS from AppSettings plus tab / table / menu fonts; fonts re-read (global changes stick)."""
+        from apps.methods.app_fonts import apply_font, font_qss
+        if hasattr(self, 'fonts'):
+            self._load_fonts_from_settings()
+            apply_font(self, self.body_font)
+        extra = font_qss(getattr(self, 'fonts', {}))
         if self.app_settings:
             try:
-                qss = self.app_settings.get_stylesheet()
-                if qss: self.setStyleSheet(qss)
+                qss = self.app_settings.get_stylesheet() or ''
+                self.setStyleSheet(qss + "\n" + extra)
             except Exception:
                 pass
+        else:
+            self.setStyleSheet(extra)
+            if self.standalone_mode and hasattr(self.app_settings, 'current_settings'):
+                from apps.utils.app_settings_system import apply_panel_effects
+                apply_panel_effects(self, self.app_settings)
 
-    def _refresh_icons(self):
-        """Called on theme change — re-apply theme and rebuild toolbar icons."""
+    def _refresh_icons(self): #vers 3
+        """Called on theme change — re-apply theme and recolour titlebar icons."""
         self._apply_theme()
-        if hasattr(self, "_corner_overlay"):
-            self._corner_overlay.update_state(self.hover_corner, self.app_settings)
-        ic = self._get_icon_color()
-        for btn_name, icon_fn in {
-            "open_btn":       "open_icon",
-            "save_btn":       "save_icon",
-            "export_btn":     "export_icon",
-            "import_btn":     "import_icon",
-            "undo_btn":       "undo_icon",
-            "info_btn":       "info_icon",
-            "properties_btn": "properties_icon",
-            "settings_btn":   "settings_icon",
-        }.items():
-            btn = getattr(self, btn_name, None)
-            if btn:
-                try: btn.setIcon(getattr(SVGIconFactory, icon_fn)(20, ic))
-                except Exception: pass
-        if self.standalone_mode:
-            for btn_name, icon_fn in {
-                "minimize_btn": "minimize_icon",
-                "maximize_btn": "maximize_icon",
-                "close_btn":    "close_icon",
-            }.items():
-                btn = getattr(self, btn_name, None)
-                if btn:
-                    try: btn.setIcon(getattr(SVGIconFactory, icon_fn)(20, ic))
-                    except Exception: pass
+        self.update()                                   # corner handle colour
+        self._refresh_titlebar_icons()
 
 
 # ═════════════════════════════════════════════════════════════════════════════
@@ -672,7 +520,7 @@ class _LayoutMixin:
     Override any _create_* method in your subclass to replace that panel.
     """
 
-    def setup_ui(self):
+    def setup_ui(self): #vers 2
         """Main layout: toolbar / three-panel splitter / status bar."""
         ml = QVBoxLayout(self)
         ml.setContentsMargins(*self.get_content_margins())
@@ -681,16 +529,24 @@ class _LayoutMixin:
         ml.addWidget(self._create_toolbar())
 
         sp = QSplitter(Qt.Orientation.Horizontal)
+        sp.setChildrenCollapsible(False)  # Ensures panels can't be accidentally squeezed to 0
+
         parts = []          # (factory, stretch, default size)
         if self.SHOW_LEFT_PANEL:
-            parts.append((self._create_left_panel, 1, 200))
+            parts.append((self._create_left_panel, 1, 100))
         parts.append((self._create_centre_panel, 5, 950))
         if self.SHOW_RIGHT_PANEL:
             parts.append((self._create_right_panel, 0,
-                          self.WS.get("sidebar_width", 82)))
+                          self.WS.get("sidebar_width", 50)))
+
         for i, (make, stretch, _w) in enumerate(parts):
-            sp.addWidget(make())
+            widget = make()
+            # Remove any harsh constraints so everything remains fully resizable
+            widget.setMinimumSize(0, 0)
+            widget.setMaximumSize(16777215, 16777215)
+            sp.addWidget(widget)
             sp.setStretchFactor(i, stretch)
+
         sizes = self.SPLITTER_SIZES or [w for _f, _s, w in parts]
         if self.SPLITTER_STRETCH:
             for i, st in enumerate(self.SPLITTER_STRETCH):
@@ -701,14 +557,15 @@ class _LayoutMixin:
 
         self._status_widget = self._create_status_bar()
         ml.addWidget(self._status_widget)
-        self._status_widget.setVisible(self.WS.get("show_statusbar", True))
+        register_statusbar(self, self._status_widget)
 
-    def _create_left_panel(self):
+    def _create_left_panel(self): #vers 2
         """Left panel — list + Add/Remove + info label.
         Override to replace with your own content.
         """
         panel = QFrame()
         panel.setFrameStyle(QFrame.Shape.StyledPanel)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         ll = QVBoxLayout(panel)
         ll.setContentsMargins(*self.get_panel_margins())
 
@@ -720,6 +577,7 @@ class _LayoutMixin:
 
         self._item_list = QListWidget()
         self._item_list.setAlternatingRowColors(True)
+        self._item_list.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._item_list.currentRowChanged.connect(
             self._on_list_selection_changed)
         ll.addWidget(self._item_list)
@@ -742,18 +600,20 @@ class _LayoutMixin:
 
         return panel
 
-    def _create_centre_panel(self):
+    def _create_centre_panel(self): #vers 3
         """Centre panel — tab view with placeholder tabs.
         Override to replace with your own canvas/tabs.
         """
         panel = QFrame()
         panel.setFrameStyle(QFrame.Shape.StyledPanel)
+        panel.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         cl = QVBoxLayout(panel)
         cl.setContentsMargins(0, 0, 0, 0)
         cl.setSpacing(0)
 
         self._view_tabs = QTabWidget()
         self._view_tabs.setDocumentMode(True)
+        self._view_tabs.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
         self._view_tabs.currentChanged.connect(self._on_tab_changed)
 
         for label in ("View A", "View B"):
@@ -767,13 +627,14 @@ class _LayoutMixin:
         cl.addWidget(self._view_tabs)
         return panel
 
-    def _create_right_panel(self):
+    def _create_right_panel(self): #vers 4
         """Right panel — sidebar with 2-col tool button grid.
         Override _populate_sidebar() to change tool buttons.
         """
         sidebar = QFrame()
         sidebar.setFrameStyle(QFrame.Shape.StyledPanel)
-        sidebar.setFixedWidth(self.WS.get("sidebar_width", 82))
+        # Removed explicit fixed width locks to let splitter handle resizing freely
+        sidebar.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
         sl = QVBoxLayout(sidebar)
         sl.setContentsMargins(2, 4, 2, 4)
         sl.setSpacing(2)
@@ -786,7 +647,7 @@ class _LayoutMixin:
         sl.addStretch(0)
         return sidebar
 
-    def _populate_sidebar(self):
+    def _populate_sidebar(self): #vers 3
         """Build the 2-col icon grid in the right sidebar.
         Override to change or extend the tool set.
         """
@@ -855,8 +716,7 @@ class _LayoutMixin:
 
     def _create_status_bar(self):
         """Status bar — single line at bottom, toggleable via settings."""
-        self._status_bar = QLabel(
-            f"Ready  |  {self.App_name}  {self.App_build}")
+        self._status_bar = QLabel(f"Ready  |  {self.App_name}  {self.App_build}")
         self._status_bar.setFixedHeight(self.statusheight)
         self._status_bar.setFont(self.infobar_font)
         self._status_bar.setStyleSheet("padding:2px 6px;")
@@ -867,11 +727,10 @@ class _LayoutMixin:
             self._status_bar.setText(msg)
 
 
-# ═════════════════════════════════════════════════════════════════════════════
 # SECTION 4 — Logic stubs
 # These are the methods your subclass overrides with actual app logic.
 # Everything above this line is pure UI — do not put app logic there.
-# ═════════════════════════════════════════════════════════════════════════════
+
 
 class _LogicStubsMixin:
     """Stub methods for subclass override.
@@ -883,7 +742,7 @@ class _LogicStubsMixin:
     def get_menu_title(self) -> str:
         return self.App_name
 
-    def _build_menus_into_qmenu(self, pm):
+    def _build_menus_into_qmenu(self, pm): #vers 2
         """Override to populate File / Edit / View menus for your app."""
         fm = pm.addMenu("File")
         fm.addAction("Open…  Ctrl+O",  self._open_file)
@@ -908,6 +767,9 @@ class _LogicStubsMixin:
         vm.addAction("Zoom In  +",     lambda: self._zoom(1.25))
         vm.addAction("Zoom Out  -",    lambda: self._zoom(0.8))
         vm.addAction("Fit  Ctrl+0",    self._fit)
+        if getattr(self, '_outer_docks', None):        # reopen closed panels, Ribbon Manager
+            vm.addSeparator()
+            self._outer_dock_menu(None, vm.addMenu("Panels"))
         vm.addSeparator()
         vm.addAction("About " + self.App_name, self._show_about)
 
@@ -956,7 +818,7 @@ class _LogicStubsMixin:
 # ═════════════════════════════════════════════════════════════════════════════
 
 class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
-                  ToolMenuMixin, QWidget):
+                  DockPanelsMixin, ToolMenuMixin, QWidget):
     """Reusable workshop base.  Subclass this, override App_name/config_key
     and the stubs in Section 4.  All chrome, theme, settings, and window
     management are inherited from the four sections above.
@@ -976,14 +838,20 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
     App_year        = "2026"
     App_description = "GUIWorkshop base template — IMG Factory 1.6"
     config_key      = "gui_workshop"
+    WS_DEFAULTS     = {}          # workshop's own settings keys (else not saved)
+    App_icon        = ""          # SVGIconFactory app icon name, e.g. "vehicle_app_icon"
+    _OUTER_LAYOUT_VERSION = 1     # bump when a workshop's dock set changes
+    DROP_EXTS       = ()          # e.g. ('.dat',): drop opens with _open_file
 
     #  Signals
     workshop_closed = pyqtSignal()
     window_closed   = pyqtSignal()
 
     #  Init
-    def __init__(self, parent=None, main_window=None):
+    def __init__(self, parent=None, main_window=None): #vers 2
         super().__init__(parent)
+        from apps.methods.edge_cursor import install_edge_cursor_reset
+        install_edge_cursor_reset()                      # resize arrow never sticks
         self.main_window     = main_window
         self.standalone_mode = (main_window is None)
         self.is_docked       = not self.standalone_mode
@@ -997,8 +865,8 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
         self.button_display_mode = "both"
 
         # Margins / spacing (consistent across all workshops)
-        self.contmergina = 1; self.contmerginb = 1
-        self.contmerginc = 1; self.contmergind = 1; self.setspacing = 2
+        self.contmergina = 5; self.contmerginb = 5          # COL corner strip
+        self.contmerginc = 5; self.contmergind = 5; self.setspacing = 2
         self.panelmergina = 5; self.panelmerginb = 5
         self.panelmerginc = 5; self.panelmergind = 5
         self.toolbarheight = 50; self.statusheight = 22
@@ -1022,17 +890,19 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
             self.app_settings.theme_changed.connect(self._refresh_icons)
 
         # Per-app settings
-        self.WS = WorkshopSettings(self.config_key)
+        self.WS = WorkshopSettings(self.config_key, self.WS_DEFAULTS)
         if self.standalone_mode:
-            self.resize(max(800, self.WS.get("window_w", 1400)),
-                        max(500, self.WS.get("window_h",  800)))
+            self.resize(max(80, self.WS.get("window_w", 1400)),
+                        max(50, self.WS.get("window_h",  800)))
             wx, wy = self.WS.get("window_x", -1), self.WS.get("window_y", -1)
             if wx >= 0 and wy >= 0: self.move(wx, wy)
 
         self._load_fonts_from_settings()
         self.icon_factory = SVGIconFactory()
         self.setWindowTitle(self.App_name)
-        self.setMinimumSize(800, 500)
+        if self.App_icon:
+            self.setWindowIcon(getattr(SVGIconFactory, self.App_icon)(64))
+        #self.setMinimumSize(800, 500)
         self._active_tool = "pencil"
         self._draw_btns   = {}
 
@@ -1048,18 +918,34 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
             self.setup_ui()
         self._setup_shortcuts()
         self._apply_theme()
+        if self.DROP_EXTS:
+            self.setAcceptDrops(True)       # dropped files open via _open_file
 
-    def _load_fonts_from_settings(self):
+    def _load_fonts_from_settings(self): #vers 3
+        """Fonts: App Settings > Fonts when 'use global fonts' is ticked, else this workshop's own."""
+        from apps.methods.app_fonts import FONT_ROLES, global_fonts, load_fonts, workshop_font_family
+        load_fonts()
         ws = self.WS
-        self.title_font   = QFont(ws.get("font_title_family",  "Arial"),
-                                  ws.get("font_title_size",     14))
-        self.panel_font   = QFont(ws.get("font_panel_family",  "Arial"),
-                                  ws.get("font_panel_size",     10))
-        self.button_font  = QFont(ws.get("font_button_family", "Arial"),
-                                  ws.get("font_button_size",    10))
-        self.infobar_font = QFont(ws.get("font_info_family",   "Courier New"),
-                                  ws.get("font_info_size",       9))
+        if ws.get("fonts_set", 0) < 1:                  # first run: compact font everywhere
+            for key in ("font_title_family", "font_panel_family", "font_button_family", "font_body_family"):
+                ws.set(key, workshop_font_family())
+            ws.set("fonts_set", 1)
+            ws.save()
+        cur = getattr(self.app_settings, 'current_settings', None) if self.app_settings else None
+        if ws.get("use_global_fonts", True) and isinstance(cur, dict):
+            self.fonts = global_fonts(cur)
+        else:
+            defaults = {'title': "Arial", 'panel': "Arial", 'button': "Arial", 'info': "Courier New"}
+            self.fonts = {}
+            for role, (_key, size) in FONT_ROLES.items():
+                fam = ws.get(f"font_{role}_family", defaults.get(role, workshop_font_family()))
+                self.fonts[role] = QFont(fam, ws.get(f"font_{role}_size", size))
+        f = self.fonts
+        self.title_font, self.panel_font, self.button_font = f['title'], f['panel'], f['button']
+        self.infobar_font, self.body_font, self.tab_font = f['info'], f['body'], f['tab']
         self.button_display_mode = ws.get("button_display_mode", "both")
+        self.section_title_font = QFont(self.panel_font.family(), 11, QFont.Weight.Bold)
+        self.setFont(self.body_font)                     # lists, fields, labels inherit it
 
     def get_content_margins(self):
         return (self.contmergina, self.contmerginb,
@@ -1069,40 +955,37 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
         return (self.panelmergina, self.panelmerginb,
                 self.panelmerginc, self.panelmergind)
 
-    def _setup_shortcuts(self):
-        for key, fn in [("Ctrl+O", self._open_file), ("Ctrl+S", self._save_file),
-                        ("Ctrl+Z", self._undo), ("Ctrl+Y", self._redo),
-                        ("Ctrl+Shift+Z", self._redo), ("Ctrl+0", self._fit),
-                        ("Ctrl+C", self._copy_item), ("Ctrl+V", self._paste_item)]:
-            QShortcut(QKeySequence(key), self).activated.connect(fn)
+    def _setup_shortcuts(self): #vers 2
+        """Named hotkey_* shortcuts, rebindable in buttons/<tool>.json."""
+        for name, key, fn in [("open", "Ctrl+O", self._open_file), ("save", "Ctrl+S", self._save_file),
+                              ("undo", "Ctrl+Z", self._undo), ("redo", "Ctrl+Y", self._redo),
+                              ("redo2", "Ctrl+Shift+Z", self._redo), ("fit", "Ctrl+0", self._fit),
+                              ("copy", "Ctrl+C", self._copy_item), ("paste", "Ctrl+V", self._paste_item)]:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.activated.connect(fn)
+            setattr(self, f"hotkey_{name}", sc)
         for key, tool in [("P","pencil"),("F","fill"),("L","line"),("R","rect"),
-                          ("K","picker"),("Z","zoom"),("X","cut"),("V","paste")]:
-            QShortcut(QKeySequence(key), self).activated.connect(
-                lambda t=tool: self._set_active_tool(t))
-        QShortcut(QKeySequence("Shift+R"), self).activated.connect(
-            lambda: self._set_active_tool("rect_fill"))
+                          ("K","picker"),("Z","zoom"),("X","cut"),("V","paste"),("Shift+R","rect_fill")]:
+            sc = QShortcut(QKeySequence(key), self)
+            sc.activated.connect(lambda t=tool: self._set_active_tool(t))
+            setattr(self, f"hotkey_tool_{tool}", sc)
 
     #  Window chrome
-    def showEvent(self, ev):
+    def showEvent(self, ev): #vers 4
+        """First show: body font onto docks built after __init__ (deferred setup_ui)."""
+        if not getattr(self, '_font_applied', False):
+            self._font_applied = True
+            from apps.methods.app_fonts import apply_font
+            apply_font(self, self.body_font)
         super().showEvent(ev)
-        if not self.standalone_mode:                 # docked: no corner handles
-            if hasattr(self, "_corner_overlay"):
-                self._corner_overlay.hide()
-            return
-        if not hasattr(self, "_corner_overlay"):
-            self._corner_overlay = _CornerOverlay(self)
-            self._corner_overlay.update_state(None, self.app_settings)
-        self._corner_overlay.setGeometry(0, 0, self.width(), self.height())
-        self._corner_overlay.raise_()
-        self._corner_overlay.show()
 
-    def resizeEvent(self, ev):
-        super().resizeEvent(ev)
-        if hasattr(self, "_corner_overlay"):
-            self._corner_overlay.setGeometry(0, 0, self.width(), self.height())
+    def paintEvent(self, ev): #vers 1
+        """Corner handles, COL style (methods/corner_handles.py)."""
+        super().paintEvent(ev)
+        paint_corner_handles(self)
 
-    def _get_resize_corner(self, pos):
-        if not self.standalone_mode:
+    def _get_resize_corner(self, pos): #vers 2
+        if self.is_docked:
             return None
         s = self.corner_size; x, y = pos.x(), pos.y()
         w, h = self.width(), self.height()
@@ -1119,25 +1002,19 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
              "bottom-right": Qt.CursorShape.SizeFDiagCursor}
         self.setCursor(c.get(corner, Qt.CursorShape.ArrowCursor))
 
-    def _handle_corner_resize(self, global_pos):
-        if not self.resize_corner or not self.drag_position: return
-        delta = global_pos - self.drag_position
-        g = self.initial_geometry; dx, dy = delta.x(), delta.y()
-        if "right"  in self.resize_corner: self.resize(max(800,g.width()+dx), self.height())
-        if "bottom" in self.resize_corner: self.resize(self.width(), max(500,g.height()+dy))
-        if "left"   in self.resize_corner:
-            self.setGeometry(g.x()+dx, g.y(), max(800,g.width()-dx), g.height())
-        if "top"    in self.resize_corner:
-            self.setGeometry(g.x(), g.y()+dy, g.width(), max(500,g.height()-dy))
-
-    def mousePressEvent(self, ev):
+    def mousePressEvent(self, ev): #vers 2
+        """Corner: system resize of that corner only (Wayland safe); title bar: system move."""
         if ev.button() != Qt.MouseButton.LeftButton:
             super().mousePressEvent(ev); return
-        self.resize_corner = self._get_resize_corner(ev.pos())
-        if self.resize_corner:
-            self.resizing = True
-            self.drag_position = ev.globalPosition().toPoint()
-            self.initial_geometry = self.geometry()
+        corner = self._get_resize_corner(ev.pos())
+        if corner:
+            E = Qt.Edge
+            edges = {"top-left": E.TopEdge | E.LeftEdge, "top-right": E.TopEdge | E.RightEdge,
+                     "bottom-left": E.BottomEdge | E.LeftEdge,
+                     "bottom-right": E.BottomEdge | E.RightEdge}[corner]
+            handle = self.windowHandle()
+            if handle:
+                handle.startSystemResize(edges)
             ev.accept(); return
         if (hasattr(self, "titlebar") and
                 self.titlebar.geometry().contains(ev.pos())):
@@ -1146,17 +1023,12 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
             ev.accept(); return
         super().mousePressEvent(ev)
 
-    def mouseMoveEvent(self, ev):
-        if ev.buttons() == Qt.MouseButton.LeftButton:
-            if self.resizing and self.resize_corner:
-                self._handle_corner_resize(ev.globalPosition().toPoint())
-                ev.accept(); return
-        else:
+    def mouseMoveEvent(self, ev): #vers 3
+        if ev.buttons() != Qt.MouseButton.LeftButton:
             corner = self._get_resize_corner(ev.pos())
             if corner != self.hover_corner:
                 self.hover_corner = corner
-                if hasattr(self, "_corner_overlay"):
-                    self._corner_overlay.update_state(corner, self.app_settings)
+                self.update()
             self._update_cursor(corner)
         super().mouseMoveEvent(ev)
 
@@ -1168,7 +1040,64 @@ class GUIWorkshop(_ToolbarMixin, _LayoutMixin, _LogicStubsMixin,
         if self.isMaximized(): self.showNormal()
         else: self.showMaximized()
 
-    def toggle_dock_mode(self): pass  # override if dock support needed
+    def _dropped_paths(self, event): #vers 1
+        """Local dropped files matching DROP_EXTS."""
+        md = event.mimeData()
+        if not md.hasUrls():
+            return []
+        return [u.toLocalFile() for u in md.urls()
+                if u.isLocalFile() and u.toLocalFile().lower().endswith(self.DROP_EXTS)]
+
+    def dragEnterEvent(self, event): #vers 1
+        """Accept files this workshop opens."""
+        if self._dropped_paths(event):
+            event.acceptProposedAction()
+        else:
+            event.ignore()
+
+    def dragMoveEvent(self, event): #vers 1
+        self.dragEnterEvent(event)
+
+    def dropEvent(self, event): #vers 1
+        """Open the first dropped file."""
+        paths = self._dropped_paths(event)
+        if not paths:
+            event.ignore()
+            return
+        event.acceptProposedAction()
+        self._open_file(paths[0])
+
+    def _ribbon_config_path(self): #vers 1
+        """Dock layout file (ribbons keep their own file)."""
+        return get_user_config_dir() / f"{self.config_key}_docks.json"
+
+    def toggle_dock_mode(self): #vers 2
+        """Tear off to a window, or return to the IMG Factory tab."""
+        if self.is_docked:
+            self._undock_from_main()
+        else:
+            self._dock_to_main()
+
+    def _undock_from_main(self): #vers 1
+        """Torn-off window: titlebar shown, corner handles active."""
+        if self.main_window is None:
+            return
+        size = self.size()
+        self.is_docked = False
+        self.setWindowFlags(Qt.WindowType.Window | Qt.WindowType.FramelessWindowHint)
+        self.toolbar.setVisible(True)
+        self.resize(max(800, size.width()), max(500, size.height()))
+        self.show()
+        self.raise_()
+
+    def _dock_to_main(self): #vers 2
+        """Return a torn-off workshop to its IMG Factory tab."""
+        from apps.methods.dock_panels import redock_to_tab
+        self.is_docked = True
+        if not redock_to_tab(self):          # tab gone: stay a window
+            self.is_docked = False
+            return
+        self.toolbar.setVisible(False)
 
     def closeEvent(self, ev):
         if self.standalone_mode:

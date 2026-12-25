@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-#this belongs in apps/components/Hex_Editor/hex_workshop.py - Version: 9
+#this belongs in apps/components/Hex_Editor/hex_workshop.py - Version: 17
 # X-Seti - September 2026 - IMG Factory 1.6 - Hex Workshop
 """
 Hex Workshop - a working hex editor for any file, with the section-tree tools of Steve-M's
@@ -19,7 +19,7 @@ RW Analyze for RenderWare streams (.dff .txd .rws ...).
     written back to its archive.
 
 ##Methods list -
-# HexWorkshop.setup_ui / _build_ribbons / load_file / load_bytes / _save_file / _save_as
+# HexWorkshop.setup_ui / _build_ribbons / load_file / load_bytes / _save_file / _save_as / _save_copy_as
 # HexWorkshop find / replace / goto / bookmarks / insert / fill / import / export / compare
 # show_hex_editor_for_file
 # show_hex_editor_for_entry
@@ -43,15 +43,18 @@ from PyQt6.QtWidgets import (
     QInputDialog, QLabel, QLineEdit, QMessageBox, QSizePolicy, QSpinBox, QSplitter, QTabWidget, QVBoxLayout,
     QWidget)
 
+from apps.methods.statusbar_func import register_statusbar
 from apps.methods.ribbon_system import RibbonMixin
+from apps.methods.ribbon_dialog import RibbonIconsMixin
 from apps.components.Hex_Editor.depends.diffcode import GUIWorkshop
 from apps.components.Hex_Editor.hex_canvas import HexDoc, HexCanvas
 from apps.components.Hex_Editor.hex_panels import (
     InspectorPanel, StructurePanel, SearchPanel, BookmarksPanel, ComparePanel, ConvertDialog, hashes)
+from apps.methods.img_factory_settings import get_user_config_dir
 
 App_name   = "Hex Workshop"
 App_release      = 2                              # raise by hand for each release
-App_file_version = 9                             # must match Version: N at the top (tests/test_app_build.py)
+App_file_version = 17                             # must match Version: N at the top (tests/test_app_build.py)
 App_build        = f"{App_release}.{App_file_version}"   # e.g. 2.N
 Build            = f"Build {App_build}"
 config_key = "hex_workshop"
@@ -59,16 +62,16 @@ config_key = "hex_workshop"
 _BIG = 48 * 1024 * 1024            # above this the structure tree is not rebuilt on every edit
 
 
-class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
+class HexWorkshop(RibbonIconsMixin, RibbonMixin, GUIWorkshop):  #vers 6
     App_name   = App_name
     App_build  = Build
     App_auth   = "X-Seti"
     config_key = config_key
     _ribbon_name = "hex_workshop"
     # Bump when the set of ribbons changes (2 = File/Edit/Search/View/Tools)
-    _RIBBON_LAYOUT_VERSION = 2
+    _RIBBON_LAYOUT_VERSION = 3
 
-    def __init__(self, parent=None, main_window=None): #vers 3
+    def __init__(self, parent=None, main_window=None): #vers 4
         self._defer_setup_ui = True
         self.doc = HexDoc()
         self._file_path: Optional[str] = None
@@ -78,7 +81,7 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
         self._struct_timer = None
         super().__init__(parent, main_window)
         if self.standalone_mode:
-            self.setWindowIcon(self.icon_factory.get_hex_workshop_icon(64))
+            self.setWindowIcon(self.icon_factory.hex_app_icon(64))
         self.setup_ui()
         self.setAcceptDrops(True)
         self._set_status("Open a file to begin (File ribbon, or drop a file here)")
@@ -92,7 +95,7 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
                 b.setVisible(False)
         return tb
 
-    def setup_ui(self): #vers 4
+    def setup_ui(self): #vers 8
         ml = QVBoxLayout(self)
         ml.setContentsMargins(*self.get_content_margins())
         ml.setSpacing(self.setspacing)
@@ -132,24 +135,15 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
         self._tabs.addTab(self.bookmarks, "Bookmarks")
         self._tabs.addTab(self.compare, "Compare")
 
-        sp = QSplitter(Qt.Orientation.Horizontal)
-        sp.addWidget(left)
-        sp.addWidget(centre)
-        sp.addWidget(self._tabs)
-        sp.setStretchFactor(1, 4)
-        sp.setCollapsible(1, False)
-        sp.setSizes(self._load_splitter() or [300, 700, 380])
-        self._splitter = sp
-        self._split_timer = QTimer(self)
-        self._split_timer.setSingleShot(True)
-        self._split_timer.timeout.connect(self._save_splitter)
-        sp.splitterMoved.connect(lambda _p, _i: self._split_timer.start(500))
-        ml.addWidget(self.ribbon_wrap(sp), 1)
+        ml.addWidget(self.ribbon_host(self._dock_layout(centre, [
+            ("Inspector", left, 220, Qt.DockWidgetArea.LeftDockWidgetArea), ("Tools", self._tabs, 300, Qt.DockWidgetArea.RightDockWidgetArea)])), 1)
         self._build_ribbons()
         self._status_widget = self._create_status_bar()
         ml.addWidget(self._status_widget)
-        self._status_widget.setVisible(self.WS.get("show_statusbar", True))
+        register_statusbar(self, self._status_widget)
         self.ribbon_restore_state()
+        self._inner_mw = self._ribbon_mw      # Ribbon Manager target
+        self._apply_ribbon_layout()
 
         # wiring
         self.canvas.cursor_changed.connect(self._on_cursor)
@@ -173,31 +167,14 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
                          ("Shift+F3", lambda: self.search._emit_find(False)), ("Ctrl+B", self._add_bookmark)):
             QShortcut(QKeySequence(keys), self, activated=fn)
 
-    def _splitter_path(self) -> Path: #vers 1
-        """Splitter sizes file beside the other workshop settings."""
-        return Path.home() / ".config" / "imgfactory" / f"{config_key}_splitter.json"
 
-    def _load_splitter(self): #vers 1
-        try:
-            s = json.loads(self._splitter_path().read_text()).get("sizes")
-            return s if isinstance(s, list) and len(s) == 3 and sum(s) > 0 else None
-        except Exception:
-            return None
-
-    def _save_splitter(self): #vers 1
-        try:
-            p = self._splitter_path()
-            p.parent.mkdir(parents=True, exist_ok=True)
-            p.write_text(json.dumps({"sizes": self._splitter.sizes()}))
-        except Exception as ex:
-            print(f"[hex_workshop] splitter save error: {ex}")
-
-    def _build_ribbons(self): #vers 2
+    def _build_ribbons(self): #vers 4
         B, C = self.ribbon_button, self.canvas
         tb = self.ribbon_toolbar("File")
         B(tb, "open_icon",   "Open a file  (Ctrl+O)", self._open_file)
         self.save_btn = B(tb, "save_icon", "Save - backs the old file up first  (Ctrl+S)", self._save_file, enabled=False)
-        B(tb, "saveas_icon", "Save As...", self._save_as)
+        B(tb, "hex_save_as_icon", "Save As...", self._save_as)
+        B(tb, "hex_save_copy_icon", "Save Copy As... - keeps editing this file", self._save_copy_as, text="Copy")
         B(tb, "get_refresh_icon", "Revert: reload the file and drop all edits", self._revert, text="Rev")
         tb.addSeparator()
         B(tb, "import_icon", "Insert / overwrite a file's bytes at the cursor...", self._import_bytes, text="Imp")
@@ -208,20 +185,20 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
         B(tb, "redo_icon", "Redo  (Ctrl+Y)", lambda: self.doc.redo())
         tb.addSeparator()
         B(tb, "copy_icon", "Copy as hex  (Ctrl+C)", C.copy_hex)
-        B(tb, "copy_icon", "Copy as text  (Ctrl+Shift+C)", C.copy_text, text="Txt")
+        B(tb, "hex_copy_text_icon", "Copy as text  (Ctrl+Shift+C)", C.copy_text, text="Txt")
         B(tb, "paste_icon", "Paste  (Ctrl+V) - hex text or plain text", C.paste)
         B(tb, "trash_icon", "Delete the selection (or the byte at the cursor)", C.delete_selection)
         tb.addSeparator()
-        self._ins_btn = B(tb, "edit_icon", "Insert mode: typing adds bytes instead of overwriting  (Insert key)", self._toggle_insert,
+        self._ins_btn = B(tb, "hex_insert_mode_icon", "Insert mode: typing adds bytes instead of overwriting  (Insert key)", self._toggle_insert,
                           checkable=True, text="Ins")
-        B(tb, "add_icon", "Insert N bytes at the cursor...", self._insert_dialog, text="+N")
-        B(tb, "paint_icon", "Fill the selection with a byte...", self._fill_dialog, text="Fill")
-        B(tb, "locate_icon", "Select all  (Ctrl+A)", C.select_all, text="All")
+        B(tb, "hex_insert_bytes_icon", "Insert N bytes at the cursor...", self._insert_dialog, text="+N")
+        B(tb, "fill_icon", "Fill the selection with a byte...", self._fill_dialog, text="Fill")
+        B(tb, "hex_select_all_icon", "Select all  (Ctrl+A)", C.select_all, text="All")
 
         tb = self.ribbon_toolbar("Search")
         B(tb, "search_icon", "Find...  (Ctrl+F)", self._focus_search)
-        B(tb, "locate_icon", "Go to offset...  (Ctrl+G)", self._goto_dialog, text="Go")
-        B(tb, "add_icon", "Bookmark the cursor  (Ctrl+B)", self._add_bookmark, text="Mark")
+        B(tb, "hex_goto_icon", "Go to offset...  (Ctrl+G)", self._goto_dialog, text="Go")
+        B(tb, "hex_bookmark_icon", "Bookmark the cursor  (Ctrl+B)", self._add_bookmark, text="Mark")
 
         self._ribbon_mw.addToolBarBreak()
         tb = self.ribbon_toolbar("View")
@@ -232,22 +209,25 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
         self._bpr.setMinimumHeight(28)
         self._bpr.currentTextChanged.connect(lambda t: self.canvas.set_bytes_per_row(int(t)))
         tb.addWidget(self._bpr)
-        B(tb, "info_icon", "Show offsets in decimal / hex", self._toggle_offsets, text="Dec")
+        B(tb, "hex_offset_base_icon", "Show offsets in decimal / hex", self._toggle_offsets, text="Dec")
         B(tb, "zoom_in_icon", "Bigger text", lambda: self._font(+1))
         B(tb, "zoom_out_icon", "Smaller text", lambda: self._font(-1))
 
         tb = self.ribbon_toolbar("Tools")
-        B(tb, "check_icon", "Hashes of the file / selection (CRC32, MD5, SHA1, SHA256)", self._show_hashes, text="Hash")
+        B(tb, "hex_hash_icon", "Hashes of the file / selection (CRC32, MD5, SHA1, SHA256)", self._show_hashes, text="Hash")
         self._rw_btns = [
-            B(tb, "convert_icon", "RenderWare: recompute every section size", self.structure.recompute, text="Size"),
-            B(tb, "convert_icon", "RenderWare: change the version of every section...", self.structure.change_version, text="Ver"),
-            B(tb, "package_icon", "RenderWare: append another file's sections...", self.structure.append_file, text="App"),
-            B(tb, "info_icon", "RenderWare: list texture names", self.structure.show_textures, text="Tex"),
-            B(tb, "export_icon", "Export the section tree as a text file...", self._export_tree, text="Tree")]
+            B(tb, "rw_section_size_icon", "RenderWare: recompute every section size", self.structure.recompute, text="Size"),
+            B(tb, "rw_version_icon", "RenderWare: change the version of every section...", self.structure.change_version, text="Ver"),
+            B(tb, "rw_append_icon", "RenderWare: append another file's sections...", self.structure.append_file, text="App"),
+            B(tb, "rw_texture_list_icon", "RenderWare: list texture names", self.structure.show_textures, text="Tex"),
+            B(tb, "get_tree_icon", "Export the section tree as a text file...", self._export_tree, text="Tree"),
+            B(tb, "rw_userdata_frame_icon", "RenderWare: User Data frame names (3ds Max export) to Frame sections",
+              self.structure.userdata_to_frame, text="UD>F"),
+            B(tb, "txd_xbox_icon", "RenderWare: convert this PC TXD to an Xbox TXD", self.structure.txd_to_xbox, text="Xbox")]
         for b in self._rw_btns:
             b.setEnabled(False)
         tb.addSeparator()
-        B(tb, "convert_icon", "Convert DFF / TXD / COL up or down between GTA III, Vice City and San Andreas (also batch)...",
+        B(tb, "rw_game_convert_icon", "Convert DFF / TXD / COL up or down between GTA III, Vice City and San Andreas (also batch)...",
           self._convert_dialog, text="Conv")
 
     # ------------------------------------------------------------------ state
@@ -383,6 +363,18 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
             self._entry_label = os.path.basename(path)
             self._save_file()
 
+    def _save_copy_as(self): #vers 1
+        """Write the current bytes to another file; this file stays open."""
+        path, _ = QFileDialog.getSaveFileName(self, "Save Copy As", self._file_path or "", "All files (*)")
+        if path:
+            from apps.methods.file_backup import safe_write_bytes
+            try:
+                safe_write_bytes(path, bytes(self.doc.data))
+            except OSError as ex:
+                QMessageBox.critical(self, "Save Copy As", str(ex))
+                return
+            self._set_status(f"Copy saved: {os.path.basename(path)}")
+
     def closeEvent(self, ev):
         if self.doc.modified:
             r = QMessageBox.question(self, "Hex Workshop", "Save changes before closing?",
@@ -396,7 +388,6 @@ class HexWorkshop(RibbonMixin, GUIWorkshop):  #vers 5
                 if self.doc.modified:
                     ev.ignore()
                     return
-        self._save_splitter()
         self.ribbon_save_state()
         super().closeEvent(ev)
 
@@ -631,8 +622,9 @@ def show_hex_editor_for_entry(main_window, row, entry_info):  #vers 2
         return None
 
 
-def open_hex_workshop(main_window=None, file_path=None):  #vers 4
+def open_hex_workshop(main_window=None, file_path=None):  #vers 5
     """Open Hex Workshop - embedded in a tab if main_window has a tab widget, standalone otherwise."""
+    from apps.methods.imgfactory_svg_icons import SVGIconFactory
     mw = main_window
     if mw and hasattr(mw, 'main_tab_widget'):
         c = QWidget()
@@ -641,16 +633,17 @@ def open_hex_workshop(main_window=None, file_path=None):  #vers 4
         w = HexWorkshop(parent=c, main_window=mw)
         l.addWidget(w)
         tw = mw.main_tab_widget
-        idx = tw.addTab(c, "Hex Workshop")
+        idx = tw.addTab(c, SVGIconFactory.hex_app_icon(20), "Hex Workshop")
         tw.setCurrentIndex(idx)
+        if hasattr(mw, 'register_tool'):
+            mw.register_tool("hex", "Hex", SVGIconFactory.hex_app_icon(20), c, "Hex Workshop")
         if hasattr(mw, '_ensure_tab_area_visible'):
             mw._ensure_tab_area_visible()
         if file_path:
             w.load_file(file_path)
         return w
     app = QApplication.instance() or QApplication(sys.argv)
-    from apps.methods.imgfactory_svg_icons import SVGIconFactory
-    app.setWindowIcon(SVGIconFactory.get_hex_workshop_icon(64))
+    app.setWindowIcon(SVGIconFactory.hex_app_icon(64))
     w = HexWorkshop(main_window=main_window)
     w.resize(1300, 800)
     w.show()
